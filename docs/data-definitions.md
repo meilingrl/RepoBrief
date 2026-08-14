@@ -136,7 +136,8 @@ Commit CSV 至少包含：`repository`、`branch`、`sha`、`message_subject`、
 ## 5. Issue
 
 GitHub Issue API 结果中出现 `pull_request` 字段的记录是 Pull Request，必须在
-清洗阶段排除，并在采集清单中记录排除数量。
+清洗阶段排除，并在 `analysis-metadata.json` 中记录排除数量。原始采集清单和
+页面 JSON 不得被分析阶段反向修改。
 
 ### 5.1 采集集合
 
@@ -181,8 +182,8 @@ Issue CSV 至少包含：`repository`、`number`、`title`、`state`、`created_
 ## 6. Release
 
 - 范围判断使用 `published_at`，不使用 `created_at`。
-- `draft == True` 的记录不进入处理后 Release CSV 或指标；若 API 返回，则在
-  原始数据和采集清单中记录排除。
+- `draft == True` 的记录不进入处理后 Release CSV 或指标；若 API 返回，则保留
+  在原始页面 JSON，并在 `analysis-metadata.json` 中记录排除数量。
 - `prerelease == True` 标记为 `prerelease`，否则为 `stable`；两类都保留并
   分别统计。
 - 相邻发布间隔按 `published_at` 升序排列后计算，单位为天。
