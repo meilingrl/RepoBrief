@@ -8,7 +8,7 @@ import pandas as pd
 import pytest
 
 from analyze import AnalysisInputError, analyze_selection, read_json
-from collect import collect_repository
+from collect import RequestFailure, collect_repository
 from tests.http_fakes import QueueClient, api_result
 
 START = datetime(2025, 1, 1, tzinfo=timezone.utc)
@@ -157,11 +157,15 @@ def collect_fixture(tmp_path: Path) -> Path:
 def test_raw_snapshot_to_csv_and_metrics_is_traceable(tmp_path) -> None:
     selection = collect_fixture(tmp_path)
 
-    processed = analyze_selection(
+    processed_root = tmp_path / "data/processed"
+    output_root = tmp_path / "output"
+    report = analyze_selection(
         selection,
-        processed_dir=tmp_path / "data/processed",
+        processed_dir=processed_root,
+        output_dir=output_root,
         now_func=StepClock(),
     )
+    processed = processed_root / report.parent.relative_to(output_root)
 
     commits = pd.read_csv(processed / "commits.csv")
     open_issues = pd.read_csv(processed / "open_issues.csv")
@@ -169,6 +173,7 @@ def test_raw_snapshot_to_csv_and_metrics_is_traceable(tmp_path) -> None:
     releases = pd.read_csv(processed / "releases.csv")
     metrics = read_json(processed / "metrics.json")
     metadata = read_json(processed / "analysis-metadata.json")
+    report_text = report.read_text(encoding="utf-8")
 
     assert list(commits["sha"]) == ["merge", "bot"]
     assert len(open_issues) == 1
@@ -186,6 +191,24 @@ def test_raw_snapshot_to_csv_and_metrics_is_traceable(tmp_path) -> None:
     assert metadata["datasets"]["releases"]["excluded_counts"]["drafts"] == 1
     assert metadata["status"] == "complete"
     assert len(metadata["csv_files"]["commits"]["sha256"]) == 64
+    assert (
+        (report.parent / "commits_by_month.png")
+        .read_bytes()
+        .startswith(b"\x89PNG\r\n\x1a\n")
+    )
+    assert (
+        (report.parent / "open_issue_age_distribution.png")
+        .read_bytes()
+        .startswith(b"\x89PNG\r\n\x1a\n")
+    )
+    assert "# RepoBrief 事实报告：example/project" in report_text
+    assert "## 2. 数据完整性摘要" in report_text
+    assert "分析范围内 Commit：2" in report_text
+    assert "当前 Open Issue：1" in report_text
+    assert "非草稿 GitHub Release：2" in report_text
+    assert "../../../../data/processed/" in report_text
+    assert str(tmp_path) not in report_text
+    assert metadata["artifacts"]["commits_by_month"]["generated"] is True
 
 
 def test_raw_page_hash_mismatch_stops_analysis(tmp_path) -> None:
@@ -202,6 +225,7 @@ def test_raw_page_hash_mismatch_stops_analysis(tmp_path) -> None:
         analyze_selection(
             selection,
             processed_dir=tmp_path / "data/processed",
+            output_dir=tmp_path / "output",
             now_func=StepClock(),
         )
 
@@ -223,4 +247,52 @@ def test_selection_manifest_path_escape_is_rejected(tmp_path) -> None:
     )
 
     with pytest.raises(AnalysisInputError, match="路径逃逸"):
-        analyze_selection(selection, processed_dir=tmp_path / "processed")
+        analyze_selection(
+            selection,
+            processed_dir=tmp_path / "processed",
+            output_dir=tmp_path / "output",
+        )
+
+
+def test_unavailable_open_issues_produce_report_without_false_chart(tmp_path) -> None:
+    client = collection_client()
+    client.outcomes[3] = RequestFailure("forbidden", "Open Issue 请求不可用")
+    selection = collect_repository(
+        "example/project",
+        requested_from=START,
+        requested_to_exclusive=END,
+        branch_option=None,
+        max_pages=100,
+        refresh=True,
+        data_dir=tmp_path / "data",
+        client=client,
+        now_func=StepClock(),
+    )
+
+    processed_root = tmp_path / "data/processed"
+    output_root = tmp_path / "output"
+    report = analyze_selection(
+        selection,
+        processed_dir=processed_root,
+        output_dir=output_root,
+        now_func=StepClock(),
+    )
+    processed = processed_root / report.parent.relative_to(output_root)
+    metadata = read_json(processed / "analysis-metadata.json")
+    report_text = report.read_text(encoding="utf-8")
+
+    assert "当前 Open Issue：不可用（Open Issue 请求不可用" in report_text
+    assert "未生成：不可用（Open Issue 请求不可用" in report_text
+    assert not (report.parent / "open_issue_age_distribution.png").exists()
+    assert metadata["artifacts"]["open_issue_age_distribution"]["generated"] is False
+
+
+def test_processed_and_output_roots_must_differ(tmp_path) -> None:
+    selection = collect_fixture(tmp_path)
+
+    with pytest.raises(AnalysisInputError, match="必须是不同目录"):
+        analyze_selection(
+            selection,
+            processed_dir=tmp_path / "same",
+            output_dir=tmp_path / "same",
+        )

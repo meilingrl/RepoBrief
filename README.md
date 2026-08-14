@@ -14,9 +14,9 @@ RepoBrief 不给项目打分，不判断项目“健康”与否，也不替用�
 ## 当前状态
 
 项目已在 2026-08-14 完成 **MVP 需求基线和技术设计**。公开仓库数据采集、
-原始 JSON、分页、限流、缓存、采集清单、数据清洗、处理后 CSV 和核心统计
-已经实现并通过离线测试；图表和 Markdown 事实报告仍待实现。已确认的产品与
-统计口径记录在需求、数据定义和 ADR 中；代码实现不得静默偏离这些文档。
+原始 JSON、分页、限流、缓存、采集清单、数据清洗、处理后 CSV、核心统计、
+两张图表和中文 Markdown 事实报告已经实现并通过离线测试。已确认的产品与统计
+口径记录在需求、数据定义和 ADR 中；代码实现不得静默偏离这些文档。
 
 ## 第一版目标
 
@@ -80,7 +80,7 @@ python collect.py https://github.com/octocat/Hello-World \
 不会将 Token 写入文件。采集结果默认位于 `data/raw/`，最后一行会打印
 `latest.json` 路径。该目录已被 Git 忽略。
 
-验证原始页面哈希、清洗数据并生成 CSV 和指标：
+验证原始页面哈希、清洗数据并生成 CSV、指标、图表和报告：
 
 ```bash
 python analyze.py
@@ -95,8 +95,15 @@ python analyze.py
 - `metrics.json`；
 - `analysis-metadata.json`。
 
+同时在 `output/` 的对应快照目录生成：
+
+- `commits_by_month.png`；
+- `open_issue_age_distribution.png`；
+- `report.md`。
+
 如需复算旧快照或使用其他输出位置，可以传入 `--selection` 和
-`--processed-dir`。分析阶段不会请求 GitHub API。
+`--processed-dir`、`--output-dir`。分析阶段不会请求 GitHub API，成功后最后一行
+会打印 `report.md` 的路径。
 
 运行离线测试与代码检查：
 
@@ -105,8 +112,8 @@ pytest
 ruff check .
 ```
 
-当前尚不能生成图表或事实报告；下一阶段会直接消费同一个 `metrics.json`
-指标对象，避免重新计算。
+CSV、图表和报告都消费同一个内存指标对象；`metrics.json` 是它的可审计副本，
+报告模板不会另算一套数字。
 
 ## 文档导航
 
@@ -123,7 +130,7 @@ ruff check .
 ```text
 RepoBrief/
 ├── collect.py                 # 获取 GitHub 数据
-├── analyze.py                 # 清洗、CSV 和核心统计
+├── analyze.py                 # 清洗、统计、图表和事实报告
 ├── requirements.txt          # 运行依赖
 ├── requirements-dev.txt      # 测试与代码检查依赖
 ├── README.md
@@ -142,5 +149,5 @@ RepoBrief/
 └── tests/                     # 固定响应与离线自动化测试
 ```
 
-说明：`collect.py` 和 `analyze.py` 的数据层已经实现。现有依赖范围是首轮实现
-的候选约束，真实仓库验收后会改为已经验证的精确版本。
+说明：MVP 主链路已经实现。现有依赖范围是首轮实现的候选约束，真实仓库验收后
+会改为已经验证的精确版本。
