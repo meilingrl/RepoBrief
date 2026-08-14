@@ -1,0 +1,5 @@
+# Runtime dependencies. Exact versions will be locked after the first verified build.
+requests>=2.31,<3
+pandas>=2.2,<4
+matplotlib>=3.8,<4
+
