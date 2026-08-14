@@ -13,9 +13,10 @@ RepoBrief 不给项目打分，不判断项目“健康”与否，也不替用�
 
 ## 当前状态
 
-项目已在 2026-08-14 完成 **MVP 需求基线冻结**，即将进入技术设计阶段，
-尚未开始实现数据采集和分析代码。已确认的产品与统计口径记录在需求、数据
-定义和 ADR 中；代码实现不得静默偏离这些文档。
+项目已在 2026-08-14 完成 **MVP 需求基线和技术设计**。公开仓库数据采集、
+原始 JSON、分页、限流、缓存和采集清单已经实现并通过离线测试；数据清洗、
+统计、图表和报告仍待实现。已确认的产品与统计口径记录在需求、数据定义和
+ADR 中；代码实现不得静默偏离这些文档。
 
 ## 第一版目标
 
@@ -48,6 +49,46 @@ flowchart LR
     I --> H
 ```
 
+## 当前可运行：数据采集
+
+创建虚拟环境并安装开发依赖：
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements-dev.txt
+```
+
+采集公开仓库：
+
+```bash
+python collect.py octocat/Hello-World
+```
+
+也可以指定日期、分支、分页上限或强制刷新：
+
+```bash
+python collect.py https://github.com/octocat/Hello-World \
+  --from 2025-08-14 \
+  --to 2026-08-14 \
+  --branch master \
+  --max-pages 100 \
+  --refresh
+```
+
+可选 Token 通过环境变量 `GITHUB_TOKEN` 提供。程序不会接受命令行 Token，也
+不会将 Token 写入文件。采集结果默认位于 `data/raw/`，最后一行会打印
+`latest.json` 路径。该目录已被 Git 忽略。
+
+运行离线测试与代码检查：
+
+```bash
+pytest
+ruff check .
+```
+
+`analyze.py` 尚未实现，当前不能生成 CSV、图表或事实报告。
+
 ## 文档导航
 
 - [产品需求](docs/requirements.md)
@@ -63,7 +104,7 @@ flowchart LR
 ```text
 RepoBrief/
 ├── collect.py                 # 获取 GitHub 数据
-├── analyze.py                 # 清洗、统计和可视化
+├── analyze.py                 # 清洗、统计和可视化（下一阶段）
 ├── requirements.txt          # 运行依赖
 ├── requirements-dev.txt      # 测试与代码检查依赖
 ├── README.md
@@ -78,9 +119,9 @@ RepoBrief/
 │   ├── raw/                   # API 原始数据，不提交仓库
 │   └── processed/             # 处理后的 CSV，不提交仓库
 ├── output/                    # 图表与单仓库报告，不提交仓库
-└── tests/
+├── pytest.ini
+└── tests/                     # 固定响应与离线自动化测试
 ```
 
-说明：`collect.py` 和 `analyze.py` 会在进入实现阶段时创建；当前文档不会假装
-这些功能已经完成。现有依赖范围是首轮实现的候选约束，真实仓库验收后会改为
-已经验证的精确版本。
+说明：`collect.py` 已实现，`analyze.py` 会在下一阶段创建。现有依赖范围是
+首轮实现的候选约束，真实仓库验收后会改为已经验证的精确版本。
