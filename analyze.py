@@ -1262,7 +1262,7 @@ def build_metrics(
     latest_commit: pd.Timestamp | None,
     context: dict[str, Any],
 ) -> dict[str, Any]:
-    """Build the single metrics object used by future charts and reports."""
+    """Build the single metrics object used by charts and reports."""
 
     return {
         "metrics_schema_version": ANALYSIS_SCHEMA_VERSION,

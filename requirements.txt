@@ -1,5 +1,4 @@
-# Runtime dependencies. Exact versions will be locked after the first verified build.
-requests>=2.31,<3
-pandas>=2.2,<4
-matplotlib>=3.8,<4
-
+# Direct runtime dependencies verified by the 2026-08-14 MVP acceptance run.
+requests==2.34.2
+pandas==3.0.5
+matplotlib==3.11.1

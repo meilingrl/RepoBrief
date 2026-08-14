@@ -34,7 +34,7 @@ RepoBrief 不给项目打分，不判断项目“健康”与否，也不替用�
 第一版不分析 Pull Request，也不计算 Issue 首次外部响应时间。相关能力已记录
 在路线图中。
 
-## 计划中的处理流程
+## 处理流程
 
 ```mermaid
 flowchart LR
@@ -115,17 +115,65 @@ ruff check .
 CSV、图表和报告都消费同一个内存指标对象；`metrics.json` 是它的可审计副本，
 报告模板不会另算一套数字。
 
+## 给 Python 初学者的数据结构说明
+
+RepoBrief 在“获取 → 清洗 → 分析 → 可视化”过程中主要使用三种数据结构：
+
+- **列表（list）**：按顺序放多条同类记录。例如一个 GitHub API 页面返回的
+  Commit 集合就是列表，可以用 `for` 循环逐条处理。
+- **字典（dict）**：用名字查找一条记录的字段。例如
+  `commit["sha"]` 取得提交哈希，`metrics["commits"]` 取得 Commit 指标组。
+- **DataFrame**：pandas 提供的二维表格，像带列名的电子表格。每行是一条记录，
+  每列是一种字段，适合筛选、处理缺失值和按月份 `groupby` 汇总。
+
+简单地说：列表回答“有哪些记录”，字典回答“一条记录有哪些字段”，DataFrame
+回答“怎样批量清洗和统计这些记录”。`collect.py` 主要处理列表和字典，
+`analyze.py` 把它们转换为 DataFrame，再生成 CSV 和指标。
+
+## 怎样增加一个统计指标
+
+以“某类 Commit 数量”为例，建议沿着现有同源链路增加：
+
+1. 先在 `docs/data-definitions.md` 写明输入字段、计算规则，以及零值、缺失和部分
+   数据应该怎样表达；不要先写结论。
+2. 在 `analyze.py` 的 `build_commit_metrics()` 或对应数据集函数中计算一次，并用
+   `metric()` 包装数值、单位、状态和限制说明。
+3. 让 `build_metrics()` 把新指标放入公共指标对象。图表和报告只读取这个对象，
+   不在模板里重复 `groupby` 或计算比例。
+4. 在报告中用 `scalar_metric_text()` 等展示函数区分数字 `0`、“部分数据”、
+   “不可用”和“不适用”。
+5. 在 `tests/test_metrics.py` 至少覆盖正常值、完整零值、字段缺失和上游部分数据；
+   如果指标进入报告，再补充 `tests/test_reporting.py` 或端到端断言。
+
+这样可以从 `report.md` 的数字追溯到 `metrics.json`、处理后 CSV、清洗规则和原始
+JSON，而不产生两套互相矛盾的算法。
+
+## 阅读报告时要注意的数据局限
+
+- Commit 数量不等于工作量、代码质量或项目价值；一次提交的大小差异可能很大。
+- Issue 数量、年龄和评论数量不等于维护质量或真实响应速度；不同仓库使用 Issue
+  的方式不同。
+- GitHub Releases 只表示 GitHub Release API 中可见的记录，不一定覆盖包管理器、
+  网站或其他渠道的发布。
+- 贡献者身份按 GitHub 登录名、邮箱、姓名依次保守分组；它不等于真实人数，同一
+  人可能出现多个身份键。
+- 机器人识别只使用 GitHub actor 类型和以 `[bot]` 结尾的登录名，无法识别的身份
+  不会被猜测成机器人。
+- 分页上限、限流、请求失败或关键字段缺失会产生“部分数据”或“不可用”。它们不
+  等于真实零值；请先查看报告顶部的完整性摘要。
+
 ## 文档导航
 
 - [产品需求](docs/requirements.md)
 - [数据口径](docs/data-definitions.md)
 - [MVP 技术设计](docs/technical-design.md)
+- [MVP 验收记录](docs/acceptance.md)
 - [初始产品范围](docs/decisions/0001-initial-product-scope.md)
 - [MVP 统计与交付口径](docs/decisions/0002-mvp-statistics-and-delivery.md)
 - [后续路线图](docs/roadmap.md)
 - [开发约定](CONTRIBUTING.md)
 
-## 计划中的项目结构
+## 项目结构
 
 ```text
 RepoBrief/
@@ -149,5 +197,5 @@ RepoBrief/
 └── tests/                     # 固定响应与离线自动化测试
 ```
 
-说明：MVP 主链路已经实现。现有依赖范围是首轮实现的候选约束，真实仓库验收后
-会改为已经验证的精确版本。
+说明：MVP 主链路已经实现。运行与开发直接依赖已按 2026-08-14 的双仓库真实
+验收环境锁定为精确版本；验收证据见 `docs/acceptance.md`。

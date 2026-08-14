@@ -140,6 +140,28 @@ def collection_client() -> QueueClient:
     )
 
 
+def sparse_collection_client(commits: list[dict] | None = None) -> QueueClient:
+    """Build a complete repository response with empty optional datasets."""
+
+    commit_items = commits or []
+    repository = {
+        "id": 2,
+        "full_name": "example/sparse",
+        "private": False,
+        "default_branch": "main",
+    }
+    return QueueClient(
+        [
+            api_result(repository),
+            api_result(commit_items[:1]),
+            api_result(commit_items),
+            api_result([]),
+            api_result([]),
+            api_result([]),
+        ]
+    )
+
+
 def collect_fixture(tmp_path: Path) -> Path:
     return collect_repository(
         "example/project",
@@ -296,3 +318,68 @@ def test_processed_and_output_roots_must_differ(tmp_path) -> None:
             processed_dir=tmp_path / "same",
             output_dir=tmp_path / "same",
         )
+
+
+def test_complete_empty_repository_activity_still_generates_honest_report(
+    tmp_path,
+) -> None:
+    selection = collect_repository(
+        "example/sparse",
+        requested_from=START,
+        requested_to_exclusive=END,
+        branch_option=None,
+        max_pages=100,
+        refresh=True,
+        data_dir=tmp_path / "data",
+        client=sparse_collection_client(),
+        now_func=StepClock(),
+    )
+
+    report = analyze_selection(
+        selection,
+        processed_dir=tmp_path / "processed",
+        output_dir=tmp_path / "output",
+        now_func=StepClock(),
+    )
+    report_text = report.read_text(encoding="utf-8")
+
+    assert "分析范围内 Commit：0" in report_text
+    assert "当前 Open Issue：0" in report_text
+    assert "请求范围内关闭的 Issue：0" in report_text
+    assert "非草稿 GitHub Release：0" in report_text
+    assert "分析期内最近 Commit：不适用" in report_text
+    assert "相邻发布间隔中位数：不适用" in report_text
+    assert (report.parent / "commits_by_month.png").exists()
+    assert (report.parent / "open_issue_age_distribution.png").exists()
+
+
+def test_only_bot_commits_still_generate_report(tmp_path) -> None:
+    only_bot = commit(
+        "bot-only",
+        "2025-06-01T00:00:00Z",
+        message="deps: automated update",
+        actor={"login": "automation[bot]", "type": "Bot"},
+    )
+    selection = collect_repository(
+        "example/sparse",
+        requested_from=START,
+        requested_to_exclusive=END,
+        branch_option=None,
+        max_pages=100,
+        refresh=True,
+        data_dir=tmp_path / "data",
+        client=sparse_collection_client([only_bot]),
+        now_func=StepClock(),
+    )
+
+    report = analyze_selection(
+        selection,
+        processed_dir=tmp_path / "processed",
+        output_dir=tmp_path / "output",
+        now_func=StepClock(),
+    )
+    report_text = report.read_text(encoding="utf-8")
+
+    assert "分析范围内 Commit：1" in report_text
+    assert "按规则识别的机器人提交：1；占比 100.0%" in report_text
+    assert report.exists()
