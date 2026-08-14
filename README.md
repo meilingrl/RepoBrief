@@ -52,6 +52,7 @@ flowchart LR
 
 - [产品需求](docs/requirements.md)
 - [数据口径](docs/data-definitions.md)
+- [MVP 技术设计](docs/technical-design.md)
 - [初始产品范围](docs/decisions/0001-initial-product-scope.md)
 - [MVP 统计与交付口径](docs/decisions/0002-mvp-statistics-and-delivery.md)
 - [后续路线图](docs/roadmap.md)
@@ -70,6 +71,7 @@ RepoBrief/
 ├── docs/
 │   ├── requirements.md
 │   ├── data-definitions.md
+│   ├── technical-design.md
 │   ├── roadmap.md
 │   └── decisions/
 ├── data/
