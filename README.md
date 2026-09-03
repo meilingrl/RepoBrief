@@ -15,6 +15,8 @@ RepoBrief 不给项目打分，不判断项目“健康”与否，也不替用�
 
 MVP 已于 2026-09-03 获得用户验收通过，基线标签为 `v0.1`。
 当前不足与后续顺序见 [简明改进清单](docs/known-limitations.md)。
+后续开发分支已增加一键运行入口；未发布变更见 [版本记录](CHANGELOG.md)，
+不覆盖 `v0.1` 的原有行为。
 
 项目已在 2026-08-14 完成 **MVP 需求基线和技术设计**。公开仓库数据采集、
 原始 JSON、分页、限流、缓存、采集清单、数据清洗、处理后 CSV、核心统计、
@@ -61,6 +63,20 @@ python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements-dev.txt
 ```
+
+开发分支推荐一键运行（`v0.1` 标签仍使用下面的两步入口）：
+
+```bash
+python repobrief.py pallets/markupsafe
+```
+
+新入口继承 `collect.py` 的日期、分支、页数、刷新和 `--data-dir` 参数，也支持
+`--processed-dir`（默认 `<data-dir>/processed`）与 `--output-dir`（默认 `output`）。
+每次运行使用独立 `data/raw/selection-*.json`，不读取或覆盖全局 `latest.json`；
+缓存仍按相同的仓库、分支和日期范围复用。运行提示包含阶段、数据集完整性、缓存
+来源及原始采集时间；标准输出只返回最终报告路径。不自动打开应用或删除数据。
+
+以下两步教学入口保持兼容：
 
 采集公开仓库：
 
@@ -172,6 +188,7 @@ JSON，而不产生两套互相矛盾的算法。
 - [MVP 技术设计](docs/technical-design.md)
 - [MVP 验收记录](docs/acceptance.md)
 - [当前不足与改进顺序](docs/known-limitations.md)
+- [下一维护迭代与验收](docs/next-iteration.md)
 - [版本记录](CHANGELOG.md)
 - [初始产品范围](docs/decisions/0001-initial-product-scope.md)
 - [MVP 统计与交付口径](docs/decisions/0002-mvp-statistics-and-delivery.md)
@@ -182,6 +199,7 @@ JSON，而不产生两套互相矛盾的算法。
 
 ```text
 RepoBrief/
+├── repobrief.py               # 一键采集与分析（开发分支新增）
 ├── collect.py                 # 获取 GitHub 数据
 ├── analyze.py                 # 清洗、统计、图表和事实报告
 ├── requirements.txt          # 运行依赖

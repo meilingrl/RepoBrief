@@ -14,6 +14,7 @@ import os
 import re
 import secrets
 import sys
+import tempfile
 import time
 from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
@@ -844,10 +845,21 @@ def write_selection(
     *,
     data_source: str,
     selected_at: datetime,
+    independent: bool = False,
 ) -> Path:
-    """Write data/raw/latest.json without changing the chosen manifest."""
+    """Write a selection, optionally reserving a unique per-run filename."""
 
     selection_path = raw_dir / "latest.json"
+    if independent:
+        try:
+            raw_dir.mkdir(parents=True, exist_ok=True)
+            descriptor, filename = tempfile.mkstemp(
+                prefix="selection-", suffix=".json", dir=raw_dir
+            )
+            os.close(descriptor)
+            selection_path = Path(filename)
+        except OSError as error:
+            raise LocalDataError("无法创建独立快照选择文件") from error
     selection = {
         "selection_schema_version": SELECTION_SCHEMA_VERSION,
         "selected_at": format_utc(selected_at),
@@ -909,8 +921,9 @@ def collect_repository(
     data_dir: Path,
     client: GitHubClient,
     now_func: Callable[[], datetime] = utc_now,
+    independent_selection: bool = False,
 ) -> Path:
-    """Collect one public repository and return its latest selection path."""
+    """Collect one public repository and return its selected snapshot file."""
 
     requested_repository = parse_repository(repository_input)
     raw_dir = data_dir / "raw"
@@ -941,6 +954,7 @@ def collect_repository(
                 cached_manifest,
                 data_source="cache",
                 selected_at=now_func(),
+                independent=independent_selection,
             )
 
     commits_url = api_repository_url(canonical_repository, "/commits")
@@ -1143,6 +1157,7 @@ def collect_repository(
         final_manifest,
         data_source="api",
         selected_at=completed_at,
+        independent=independent_selection,
     )
 
 
