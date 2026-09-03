@@ -13,6 +13,9 @@ RepoBrief 不给项目打分，不判断项目“健康”与否，也不替用�
 
 ## 当前状态
 
+MVP 已于 2026-09-03 获得用户验收通过，基线标签为 `v0.1`。
+当前不足与后续顺序见 [简明改进清单](docs/known-limitations.md)。
+
 项目已在 2026-08-14 完成 **MVP 需求基线和技术设计**。公开仓库数据采集、
 原始 JSON、分页、限流、缓存、采集清单、数据清洗、处理后 CSV、核心统计、
 两张图表和中文 Markdown 事实报告已经实现并通过离线测试。已确认的产品与统计
@@ -168,6 +171,8 @@ JSON，而不产生两套互相矛盾的算法。
 - [数据口径](docs/data-definitions.md)
 - [MVP 技术设计](docs/technical-design.md)
 - [MVP 验收记录](docs/acceptance.md)
+- [当前不足与改进顺序](docs/known-limitations.md)
+- [版本记录](CHANGELOG.md)
 - [初始产品范围](docs/decisions/0001-initial-product-scope.md)
 - [MVP 统计与交付口径](docs/decisions/0002-mvp-statistics-and-delivery.md)
 - [后续路线图](docs/roadmap.md)
