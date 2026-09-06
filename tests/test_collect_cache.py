@@ -6,12 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from collect import (
-    FatalCollectionError,
-    RequestFailure,
-    collect_repository,
-    read_json,
-)
+from repobrief.adapters.github.collection import collect_repository
+from repobrief.adapters.storage.raw import read_json
+from repobrief.domain.errors import FatalCollectionError, RequestFailure
 from tests.http_fakes import QueueClient, api_result
 
 START = datetime(2025, 8, 14, tzinfo=timezone.utc)

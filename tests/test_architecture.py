@@ -1,0 +1,111 @@
+"""Executable dependency policy: fail before architectural erosion ships."""
+
+import ast
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+PACKAGE = ROOT / "repobrief"
+
+
+def imports(path: Path) -> set[str]:
+    result = set()
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import):
+            result.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0, (
+                f"Use explicit package imports: {path}:{node.lineno}"
+            )
+            module = node.module or ""
+            result.add(module)
+            result.update(f"{module}.{alias.name}" for alias in node.names)
+    return result
+
+
+def test_domain_and_application_have_no_outward_dependencies():
+    for layer in ("domain", "application"):
+        for path in (PACKAGE / layer).rglob("*.py"):
+            for dependency in imports(path):
+                assert dependency.split(".")[0] not in {
+                    "requests",
+                    "matplotlib",
+                    "argparse",
+                    "subprocess",
+                    "fastapi",
+                    "collect",
+                    "analyze",
+                    "tkinter",
+                }, (path, dependency)
+                if dependency.startswith("repobrief."):
+                    allowed = (
+                        {"domain"} if layer == "domain" else {"domain", "application"}
+                    )
+                    assert dependency.split(".")[1] in allowed, (path, dependency)
+
+
+def test_adapters_do_not_import_entrypoints_or_composition_root():
+    for path in (PACKAGE / "adapters").rglob("*.py"):
+        for dependency in imports(path):
+            assert dependency not in {"collect", "analyze", "repobrief.runtime"}, (
+                path,
+                dependency,
+            )
+            assert not dependency.startswith("repobrief.cli"), (path, dependency)
+
+
+def test_package_dependency_graph_is_acyclic():
+    paths = list(PACKAGE.rglob("*.py"))
+    modules = {}
+    for path in paths:
+        parts = ("repobrief", *path.relative_to(PACKAGE).with_suffix("").parts)
+        if parts[-1] == "__init__":
+            parts = parts[:-1]
+        modules[".".join(parts)] = path
+    graph = {name: imports(path) & modules.keys() for name, path in modules.items()}
+
+    def visit(name, ancestors):
+        assert name not in ancestors, "Import cycle: " + " → ".join([*ancestors, name])
+        if name in complete:
+            return
+        for dependency in graph[name]:
+            visit(dependency, [*ancestors, name])
+        complete.add(name)
+
+    complete = set()
+    for module in graph:
+        visit(module, [])
+
+
+def test_importing_application_does_not_load_network_or_plotting():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; import repobrief.application.report; import repobrief.application.analysis; assert 'requests' not in sys.modules; assert 'matplotlib' not in sys.modules",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_cli_launchers_keep_help_contract():
+    for arguments in (
+        ["repobrief.py"],
+        ["collect.py"],
+        ["analyze.py"],
+        ["-m", "repobrief"],
+    ):
+        result = subprocess.run(
+            [sys.executable, *arguments, "--help"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        assert "usage:" in result.stdout

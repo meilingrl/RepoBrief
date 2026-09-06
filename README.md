@@ -18,6 +18,11 @@ MVP 已于 2026-09-03 获得用户验收通过，基线标签为 `v0.1`。
 后续开发分支已增加一键运行入口；未发布变更见 [版本记录](CHANGELOG.md)，
 不覆盖 `v0.1` 的原有行为。
 
+2026-09-04 起按模块化单体维护：业务规则、应用用例、网络/存储/展示适配器与
+命令行分离，图形界面将复用应用服务。见 [当前架构](docs/architecture.md) 与
+[前端选型](docs/frontend-options.md)。用户已确认 React + TypeScript + Vite、FastAPI
+以及 Tauri 2 桌面外壳；前端、接口服务和桌面安装包尚未实现。
+
 项目已在 2026-08-14 完成 **MVP 需求基线和技术设计**。公开仓库数据采集、
 原始 JSON、分页、限流、缓存、采集清单、数据清洗、处理后 CSV、核心统计、
 两张图表和中文 Markdown 事实报告已经实现并通过离线测试。已确认的产品与统计
@@ -47,7 +52,7 @@ flowchart LR
     B --> C["保存原始 JSON 与采集清单"]
     C --> D["pandas 清洗"]
     D --> E["处理后 CSV"]
-    E --> F["公共统计函数"]
+    D --> F["公共统计函数"]
     F --> G["图表"]
     F --> H["事实报告"]
     C --> I["完整性与覆盖范围"]
@@ -69,6 +74,8 @@ python -m pip install -r requirements-dev.txt
 ```bash
 python repobrief.py pallets/markupsafe
 ```
+
+也可使用包入口 `python -m repobrief pallets/markupsafe`。
 
 新入口继承 `collect.py` 的日期、分支、页数、刷新和 `--data-dir` 参数，也支持
 `--processed-dir`（默认 `<data-dir>/processed`）与 `--output-dir`（默认 `output`）。
@@ -146,8 +153,8 @@ RepoBrief 在“获取 → 清洗 → 分析 → 可视化”过程中主要使�
   每列是一种字段，适合筛选、处理缺失值和按月份 `groupby` 汇总。
 
 简单地说：列表回答“有哪些记录”，字典回答“一条记录有哪些字段”，DataFrame
-回答“怎样批量清洗和统计这些记录”。`collect.py` 主要处理列表和字典，
-`analyze.py` 把它们转换为 DataFrame，再生成 CSV 和指标。
+回答“怎样批量清洗和统计这些记录”。采集适配器主要处理列表和字典，
+`repobrief/domain/cleaning/` 把记录转换为 DataFrame，再供指标计算与 CSV 导出。
 
 ## 怎样增加一个统计指标
 
@@ -155,7 +162,7 @@ RepoBrief 在“获取 → 清洗 → 分析 → 可视化”过程中主要使�
 
 1. 先在 `docs/data-definitions.md` 写明输入字段、计算规则，以及零值、缺失和部分
    数据应该怎样表达；不要先写结论。
-2. 在 `analyze.py` 的 `build_commit_metrics()` 或对应数据集函数中计算一次，并用
+2. 在 `repobrief/domain/metrics/commits.py` 的 `build_commit_metrics()` 或对应数据集函数中计算一次，并用
    `metric()` 包装数值、单位、状态和限制说明。
 3. 让 `build_metrics()` 把新指标放入公共指标对象。图表和报告只读取这个对象，
    不在模板里重复 `groupby` 或计算比例。
@@ -186,6 +193,12 @@ JSON，而不产生两套互相矛盾的算法。
 - [产品需求](docs/requirements.md)
 - [数据口径](docs/data-definitions.md)
 - [MVP 技术设计](docs/technical-design.md)
+- [当前模块化架构](docs/architecture.md)
+- [前端技术与交付形态](docs/frontend-options.md)
+- [Web 与桌面共享技术栈决策](docs/decisions/0004-shared-web-desktop-stack.md)
+- [Tauri 2 桌面外壳决策](docs/decisions/0005-tauri-desktop-shell.md)
+- [桌面预览版产品基线](docs/decisions/0006-desktop-preview-product-baseline.md)
+- [桌面预览版设计规格](docs/superpowers/specs/2026-09-06-desktop-preview-design.md)
 - [MVP 验收记录](docs/acceptance.md)
 - [当前不足与改进顺序](docs/known-limitations.md)
 - [下一维护迭代与验收](docs/next-iteration.md)
@@ -200,8 +213,14 @@ JSON，而不产生两套互相矛盾的算法。
 ```text
 RepoBrief/
 ├── repobrief.py               # 一键采集与分析（开发分支新增）
-├── collect.py                 # 获取 GitHub 数据
-├── analyze.py                 # 清洗、统计、图表和事实报告
+├── collect.py                 # 旧采集入口与兼容导出
+├── analyze.py                 # 旧分析入口与兼容导出
+├── repobrief/                 # 可复用 Python 包
+│   ├── runtime.py            # 本地适配器装配
+│   ├── cli/                  # 命令行交互
+│   ├── application/          # 用例、请求、结果、进度事件
+│   ├── domain/               # 清洗、指标、输入与质量规则
+│   └── adapters/             # GitHub、存储、图表和报告
 ├── requirements.txt          # 运行依赖
 ├── requirements-dev.txt      # 测试与代码检查依赖
 ├── README.md

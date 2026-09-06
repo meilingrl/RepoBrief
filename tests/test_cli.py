@@ -7,7 +7,8 @@ import pytest
 
 import analyze
 import collect
-import repobrief
+from repobrief import runtime
+from repobrief.cli import run as repobrief
 from tests.http_fakes import QueueClient, api_result
 from tests.test_end_to_end import collection_client
 
@@ -45,7 +46,7 @@ def test_one_command_generates_honest_report(tmp_path, monkeypatch, capsys, scen
         received_tokens.append(token)
         return client
 
-    monkeypatch.setattr(collect, "GitHubClient", make_client)
+    monkeypatch.setattr(runtime, "GitHubClient", make_client)
     monkeypatch.setenv("GITHUB_TOKEN", "test-only-not-a-credential")
     assert repobrief.main(argv) == 0
     captured = capsys.readouterr()
@@ -75,7 +76,7 @@ def test_one_command_generates_honest_report(tmp_path, monkeypatch, capsys, scen
 
 
 def test_changing_global_latest_cannot_redirect_this_run(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(collect, "GitHubClient", lambda token: collection_client())
+    monkeypatch.setattr(runtime, "GitHubClient", lambda token: collection_client())
     original_analyze = analyze.analyze_selection
 
     def other_run_changes_latest(selection, **kwargs):
@@ -83,7 +84,7 @@ def test_changing_global_latest_cannot_redirect_this_run(tmp_path, monkeypatch, 
         assert selection.name != "latest.json"
         return original_analyze(selection, **kwargs)
 
-    monkeypatch.setattr(analyze, "analyze_selection", other_run_changes_latest)
+    monkeypatch.setattr(runtime, "analyze_selection", other_run_changes_latest)
     assert repobrief.main(arguments(tmp_path)) == 0
     report = Path(capsys.readouterr().out.strip())
     assert "事实报告：example/project" in report.read_text()
@@ -98,7 +99,7 @@ def test_cache_reuse_has_new_selection_and_preserves_first(
     first_client = collection_client()
     second_client = QueueClient([api_result(first_client.outcomes[0]["data"])])
     clients = iter([first_client, second_client])
-    monkeypatch.setattr(collect, "GitHubClient", lambda token: next(clients))
+    monkeypatch.setattr(runtime, "GitHubClient", lambda token: next(clients))
     assert repobrief.main(arguments(tmp_path)) == 0
     capsys.readouterr()
     first_selection = next((tmp_path / "data/raw").glob("selection-*.json"))
@@ -120,7 +121,7 @@ def test_bad_input_fails_before_network(tmp_path, monkeypatch, invalid):
     def forbidden_client(token):
         pytest.fail("invalid input must not construct a network client")
 
-    monkeypatch.setattr(collect, "GitHubClient", forbidden_client)
+    monkeypatch.setattr(runtime, "GitHubClient", forbidden_client)
     argv = arguments(tmp_path)
     if invalid == "repository":
         argv[0] = "owner/repo/issues"
@@ -147,18 +148,18 @@ def test_collection_failure_exit_codes(tmp_path, monkeypatch, capsys, failure, c
     def failing_collection(*args, **kwargs):
         raise failure
 
-    monkeypatch.setattr(collect, "collect_repository", failing_collection)
+    monkeypatch.setattr(runtime, "collect_repository", failing_collection)
     assert repobrief.main(arguments(tmp_path)) == code
     assert capsys.readouterr().out == ""
 
 
 def test_analysis_failure_does_not_print_success_path(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(collect, "GitHubClient", lambda token: collection_client())
+    monkeypatch.setattr(runtime, "GitHubClient", lambda token: collection_client())
 
     def failing_analysis(*args, **kwargs):
         raise analyze.AnalysisInputError("模拟原始页损坏")
 
-    monkeypatch.setattr(analyze, "analyze_selection", failing_analysis)
+    monkeypatch.setattr(runtime, "analyze_selection", failing_analysis)
     assert repobrief.main(arguments(tmp_path)) == 4
     captured = capsys.readouterr()
     assert captured.out == ""

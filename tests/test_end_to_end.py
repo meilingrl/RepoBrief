@@ -7,8 +7,10 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from analyze import AnalysisInputError, analyze_selection, read_json
-from collect import RequestFailure, collect_repository
+from repobrief.adapters.analysis import analyze_selection
+from repobrief.adapters.github.collection import collect_repository
+from repobrief.adapters.storage.analysis import read_json
+from repobrief.domain.errors import AnalysisInputError, RequestFailure
 from tests.http_fakes import QueueClient, api_result
 
 START = datetime(2025, 1, 1, tzinfo=timezone.utc)

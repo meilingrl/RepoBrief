@@ -5,16 +5,14 @@ from datetime import datetime, timezone
 import pandas as pd
 import pytest
 
-from analyze import (
+from repobrief.domain.analysis_rules import (
     bot_classification,
     classify_work_type,
-    clean_commits,
-    clean_issues,
-    clean_latest_commit,
-    clean_releases,
     contributor_key,
-    issue_age_bucket,
 )
+from repobrief.domain.cleaning.commits import clean_commits, clean_latest_commit
+from repobrief.domain.cleaning.issues import clean_issues, issue_age_bucket
+from repobrief.domain.cleaning.releases import clean_releases
 
 
 def context() -> dict[str, object]:

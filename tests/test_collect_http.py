@@ -5,12 +5,9 @@ from datetime import datetime, timezone
 import pytest
 import requests
 
-from collect import (
-    GitHubClient,
-    RequestFailure,
-    extract_next_url,
-    fetch_pages,
-)
+from repobrief.adapters.github.client import GitHubClient, extract_next_url
+from repobrief.adapters.github.pagination import fetch_pages
+from repobrief.domain.errors import RequestFailure
 from tests.http_fakes import FakeResponse, QueueClient, QueueSession, api_result
 
 API_URL = "https://api.github.com/repos/octocat/Hello-World/issues"
