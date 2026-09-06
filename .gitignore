@@ -1,4 +1,5 @@
 # Python
+.superpowers/
 __pycache__/
 *.py[cod]
 .pytest_cache/
@@ -27,4 +28,3 @@ data/processed/*
 !data/processed/.gitkeep
 output/*
 !output/.gitkeep
-
