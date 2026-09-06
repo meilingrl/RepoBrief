@@ -49,6 +49,7 @@ def _run_report_process(
         messages.put(ProgressEvent(event.phase, event.repository))
 
     try:
+        staging_dir = workspace.task_staging(task.id)
         result = ReportService(backend_factory()).run(
             workspace.report_request_for(task),
             on_progress=forward,
@@ -62,9 +63,23 @@ def _run_report_process(
         if cancelled.is_set():
             messages.put(WorkerOutcome("cancelled"))
         elif result.status == "complete":
-            messages.put(WorkerOutcome("completed"))
+            messages.put(
+                WorkerOutcome(
+                    "completed",
+                    result=result,
+                    staging_dir=staging_dir,
+                    manifest=workspace.manifest_for(task, result, staging_dir),
+                )
+            )
         elif result.status == "partial":
-            messages.put(WorkerOutcome("partial"))
+            messages.put(
+                WorkerOutcome(
+                    "partial",
+                    result=result,
+                    staging_dir=staging_dir,
+                    manifest=workspace.manifest_for(task, result, staging_dir),
+                )
+            )
         else:
             messages.put(WorkerOutcome("failed"))
 
@@ -157,10 +172,13 @@ class DesktopWorker:
         with self._lock:
             if self._active is not active:
                 return
-            self._active = None
+        active.process.join()
+        with self._lock:
+            if self._active is not active:
+                return
             if active.cancellation_requested:
                 outcome = WorkerOutcome("cancelled")
-        active.process.join()
+            self._active = None
         self._notify(callback, outcome)
 
     @staticmethod

@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from multiprocessing import Event, get_context
 from pathlib import Path
 from threading import Event as ThreadEvent
+from time import monotonic, sleep
 
 import pytest
 
@@ -73,20 +74,68 @@ class CompleteBackendFactory:
         return CompleteBackend()
 
 
+def _wait_for_release(release: Event) -> None:
+    release.wait(timeout=10)
+
+
+class LingerAfterResultBackend(CompleteBackend):
+    """Leave a real descendant alive after the terminal message is queued."""
+
+    def __init__(self, started: Event, release: Event) -> None:
+        super().__init__()
+        self.started = started
+        self.release = release
+
+    def analyze(self, request: ReportRequest, selection: Path) -> ReportResult:
+        descendant = get_context("spawn").Process(
+            target=_wait_for_release,
+            args=(self.release,),
+        )
+        descendant.start()
+        self.started.set()
+        return super().analyze(request, selection)
+
+
+class LingerAfterResultBackendFactory:
+    def __init__(self, started: Event, release: Event) -> None:
+        self.started = started
+        self.release = release
+
+    def __call__(self) -> LingerAfterResultBackend:
+        return LingerAfterResultBackend(self.started, self.release)
+
+
 class ControlledWorkspace:
     def __init__(self, root: Path) -> None:
         self.root = root
 
+    def task_staging(self, task_id: str) -> Path:
+        return self.root / "staging" / task_id
+
     def report_request_for(self, task: TaskRecord) -> ReportRequest:
+        staging = self.task_staging(task.id)
         return ReportRequest(
             repository=task.request.repository,
             requested_from=task.request.requested_from,
             requested_to_exclusive=task.request.requested_to_exclusive,
-            data_dir=self.root / "data",
-            output_dir=self.root / "output",
+            data_dir=staging / "data",
+            output_dir=staging / "output",
             branch=task.request.branch,
             max_pages=task.request.max_pages,
         )
+
+    def manifest_for(
+        self,
+        task: TaskRecord,
+        result: ReportResult,
+        staging: Path,
+    ) -> dict[str, object]:
+        assert staging == self.task_staging(task.id)
+        assert result.report_path == staging / "output" / "report.md"
+        return {
+            "task_id": task.id,
+            "files": [{"path": "output/report.md"}],
+        }
 
 
 def task() -> TaskRecord:
@@ -185,6 +234,116 @@ def test_worker_forwards_only_actual_report_phases_without_paths(
     assert [
         message.status for message in received if isinstance(message, WorkerOutcome)
     ] == ["completed"]
+
+
+def test_successful_worker_outcome_keeps_controlled_result_and_handoff(
+    tmp_path: Path,
+) -> None:
+    workspace = ControlledWorkspace(tmp_path)
+    worker = DesktopWorker(
+        backend_factory=CompleteBackendFactory(),
+        workspace=workspace,
+        context=get_context("spawn"),
+    )
+    received: list[ProgressEvent | WorkerOutcome] = []
+    terminal = ThreadEvent()
+    record = task()
+
+    def on_message(message: ProgressEvent | WorkerOutcome) -> None:
+        received.append(message)
+        if isinstance(message, WorkerOutcome):
+            terminal.set()
+
+    worker.start(record, on_message)
+
+    assert terminal.wait(timeout=10)
+    outcome = next(
+        message for message in received if isinstance(message, WorkerOutcome)
+    )
+    staging = workspace.task_staging(record.id)
+
+    assert outcome.status == "completed"
+    assert outcome.result == ReportResult(
+        report_path=staging / "output" / "report.md",
+        processed_dir=staging / "data" / "processed",
+        selection_path=staging / "data" / "selection.json",
+        status="complete",
+        data_source="api",
+        collected_at="2026-01-01T00:00:00Z",
+        datasets=(DatasetSummary("commits", "complete"),),
+    )
+    assert outcome.staging_dir == staging
+    assert outcome.manifest == {
+        "task_id": record.id,
+        "files": [{"path": "output/report.md"}],
+    }
+    assert all(
+        message.selection_path is None
+        for message in received
+        if isinstance(message, ProgressEvent)
+    )
+
+
+def test_worker_keeps_active_slot_until_terminal_child_is_joined(
+    tmp_path: Path,
+) -> None:
+    context = get_context("spawn")
+    descendant_started = context.Event()
+    descendant_release = context.Event()
+    worker = DesktopWorker(
+        backend_factory=LingerAfterResultBackendFactory(
+            descendant_started,
+            descendant_release,
+        ),
+        workspace=ControlledWorkspace(tmp_path),
+        context=context,
+    )
+    first_terminal = ThreadEvent()
+    second_terminal = ThreadEvent()
+    first = task()
+    second = task()
+    second_started_early = False
+
+    worker.start(
+        first,
+        lambda message: (
+            first_terminal.set() if isinstance(message, WorkerOutcome) else None
+        ),
+    )
+
+    assert descendant_started.wait(timeout=10)
+    try:
+        deadline = monotonic() + 2
+        while monotonic() < deadline:
+            try:
+                worker.start(
+                    second,
+                    lambda message: (
+                        second_terminal.set()
+                        if isinstance(message, WorkerOutcome)
+                        else None
+                    ),
+                )
+            except WorkerAlreadyRunningError:
+                sleep(0.01)
+            else:
+                second_started_early = True
+                break
+    finally:
+        descendant_release.set()
+
+    assert first_terminal.wait(timeout=10)
+    if second_started_early:
+        assert second_terminal.wait(timeout=10)
+    assert not second_started_early
+
+    worker.start(
+        second,
+        lambda message: (
+            second_terminal.set() if isinstance(message, WorkerOutcome) else None
+        ),
+    )
+    assert second_terminal.wait(timeout=10)
 
 
 def test_report_service_cancels_between_collection_and_analysis(tmp_path: Path) -> None:
