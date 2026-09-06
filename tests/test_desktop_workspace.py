@@ -369,7 +369,7 @@ def test_failed_publish_retains_evidence_and_allows_retry(
     report.write_text("facts", encoding="utf-8")
     manifest = manifest_for(staging)
 
-    def fail_placement(source: Path, destination: Path) -> None:
+    def fail_placement(source: Path, destination: Path, **_kwargs: Any) -> None:
         raise OSError(f"cannot place {source} at {destination}")
 
     monkeypatch.setattr(
@@ -496,6 +496,125 @@ def test_move_snapshot_to_trash_is_recoverable_and_never_overwrites(
     assert sentinel.read_text(encoding="utf-8") == "keep"
 
 
+def _directory_change_times(path: Path) -> tuple[int, int]:
+    """Return metadata that changes when an outside directory is mutated."""
+
+    details = path.stat()
+    return details.st_mtime_ns, details.st_ctime_ns
+
+
+def _swap_managed_root_after_assertion(
+    workspace: DesktopWorkspace,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    assertion_number: int,
+    managed_root: Path,
+    outside: Path,
+) -> None:
+    """Replace one managed root immediately after a known operation check."""
+
+    original_assert = workspace._assert_managed_roots
+    assertions = 0
+
+    def assert_then_swap() -> None:
+        nonlocal assertions
+        original_assert()
+        assertions += 1
+        if assertions == assertion_number:
+            managed_root.rmdir()
+            managed_root.symlink_to(outside, target_is_directory=True)
+
+    monkeypatch.setattr(workspace, "_assert_managed_roots", assert_then_swap)
+
+
+def test_task_staging_rejects_staging_root_swapped_after_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _swap_managed_root_after_assertion(
+        workspace,
+        monkeypatch,
+        assertion_number=1,
+        managed_root=workspace.staging_root,
+        outside=outside,
+    )
+
+    with pytest.raises(WorkspaceIntegrityError, match="受控|目录|发布"):
+        workspace.task_staging("task-1")
+
+    assert list(outside.iterdir()) == []
+
+
+def test_publish_rejects_snapshots_root_swapped_after_final_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    staging = workspace.task_staging("task-1")
+    (staging / "report.md").write_text("facts", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _swap_managed_root_after_assertion(
+        workspace,
+        monkeypatch,
+        assertion_number=2,
+        managed_root=workspace.snapshots_root,
+        outside=outside,
+    )
+
+    with pytest.raises(WorkspaceIntegrityError, match="受控|目录|发布"):
+        workspace.publish_snapshot("task-1", staging, manifest_for(staging))
+
+    assert (staging / "report.md").read_text(encoding="utf-8") == "facts"
+    assert list(outside.iterdir()) == []
+
+
+def test_export_rejects_exports_root_swapped_after_final_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    snapshot_id, _ = publish_fixture(workspace)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_times = _directory_change_times(outside)
+    _swap_managed_root_after_assertion(
+        workspace,
+        monkeypatch,
+        assertion_number=3,
+        managed_root=workspace.exports_root,
+        outside=outside,
+    )
+
+    with pytest.raises(WorkspaceIntegrityError, match="受控|目录|导出|managed"):
+        workspace.export_snapshot(snapshot_id)
+
+    assert list(outside.iterdir()) == []
+    assert _directory_change_times(outside) == outside_times
+
+
+def test_trash_move_rejects_trash_root_swapped_after_final_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    snapshot_id, snapshot_root = publish_fixture(workspace)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _swap_managed_root_after_assertion(
+        workspace,
+        monkeypatch,
+        assertion_number=2,
+        managed_root=workspace.trash_root,
+        outside=outside,
+    )
+
+    with pytest.raises(WorkspaceIntegrityError, match="受控|目录|回收"):
+        workspace.move_snapshot_to_trash(snapshot_id)
+
+    assert snapshot_root.exists()
+    assert list(outside.iterdir()) == []
+
+
 def test_export_nested_destination_symlink_swap_cannot_create_outside_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -530,3 +649,174 @@ def test_export_nested_destination_symlink_swap_cannot_create_outside_evidence(
 
     assert not (outside / "metrics.json").exists()
     assert list(outside.iterdir()) == []
+
+
+def _write_duplicate_key(manifest_path: Path, original: str, duplicate: str) -> None:
+    """Inject one physical duplicate key without changing the parsed mapping."""
+
+    text = manifest_path.read_text(encoding="utf-8")
+    assert original in text
+    manifest_path.write_text(text.replace(original, duplicate, 1), encoding="utf-8")
+
+
+def test_duplicate_top_level_key_with_credential_blocks_verification_and_export(
+    tmp_path: Path,
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    snapshot_id, _ = publish_fixture(workspace)
+    manifest_path = workspace.snapshot_paths(snapshot_id).manifest
+    discarded_credential = "Bearer discarded-credential-value"
+    _write_duplicate_key(
+        manifest_path,
+        '"branch": "main",',
+        f'"branch": "{discarded_credential}",\n  "branch": "main",',
+    )
+
+    verification = workspace.verify_snapshot(snapshot_id)
+
+    assert verification.verified is False
+    assert discarded_credential in manifest_path.read_text(encoding="utf-8")
+    with pytest.raises(WorkspaceIntegrityError, match="校验"):
+        workspace.export_snapshot(snapshot_id)
+    assert not (workspace.exports_root / snapshot_id).exists()
+
+
+def test_duplicate_file_item_key_is_unverified(tmp_path: Path) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    snapshot_id, _ = publish_fixture(workspace)
+    _write_duplicate_key(
+        workspace.snapshot_paths(snapshot_id).manifest,
+        '"path": "report.md",',
+        '"path": "credentials=discarded",\n      "path": "report.md",',
+    )
+
+    assert workspace.verify_snapshot(snapshot_id).verified is False
+
+
+def test_duplicate_actual_budget_key_is_unverified(tmp_path: Path) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    snapshot_id, _ = publish_fixture(workspace)
+    _write_duplicate_key(
+        workspace.snapshot_paths(snapshot_id).manifest,
+        '"max_pages": 100',
+        '"max_pages": 1,\n    "max_pages": 100',
+    )
+
+    assert workspace.verify_snapshot(snapshot_id).verified is False
+
+
+def test_duplicate_triggered_limit_key_is_unverified(tmp_path: Path) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    snapshot_id, _ = publish_fixture(workspace)
+    manifest_path = workspace.snapshot_paths(snapshot_id).manifest
+    rewrite_manifest(
+        manifest_path,
+        update={
+            "triggered_limits": [
+                {
+                    "dataset": "commits",
+                    "limit": 100,
+                    "name": "max_pages",
+                    "observed": 100,
+                    "reason": "page cap",
+                }
+            ]
+        },
+    )
+    _write_duplicate_key(
+        manifest_path,
+        '"limit": 100,',
+        '"limit": 1,\n      "limit": 100,',
+    )
+
+    assert workspace.verify_snapshot(snapshot_id).verified is False
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_publish_rejects_nonfinite_triggered_limit_values(
+    tmp_path: Path, value: float
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    staging = workspace.task_staging("task-1")
+    (staging / "report.md").write_text("facts", encoding="utf-8")
+    manifest = manifest_for(staging)
+    manifest["triggered_limits"] = [
+        {
+            "dataset": "commits",
+            "limit": value,
+            "name": "max_pages",
+            "observed": 100,
+            "reason": "page cap",
+        }
+    ]
+
+    with pytest.raises(WorkspaceIntegrityError, match="limit|JSON|manifest"):
+        workspace.publish_snapshot("task-1", staging, manifest)
+
+    assert not (staging / "snapshot-manifest.json").exists()
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_nonfinite_manifest_literals_are_unverified(
+    tmp_path: Path, value: float
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    snapshot_id, _ = publish_fixture(workspace)
+    manifest_path = workspace.snapshot_paths(snapshot_id).manifest
+    rewrite_manifest(
+        manifest_path,
+        update={
+            "triggered_limits": [
+                {
+                    "dataset": "commits",
+                    "limit": value,
+                    "name": "max_pages",
+                    "observed": 100,
+                    "reason": "page cap",
+                }
+            ]
+        },
+    )
+
+    with pytest.raises(WorkspaceIntegrityError, match="JSON|有限|数值"):
+        workspace._read_manifest(workspace.snapshot_paths(snapshot_id).root)
+    assert workspace.verify_snapshot(snapshot_id).verified is False
+
+
+def test_manifest_sealing_never_overwrites_file_injected_after_preflight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    staging = workspace.task_staging("task-1")
+    (staging / "report.md").write_text("facts", encoding="utf-8")
+    manifest_path = staging / "snapshot-manifest.json"
+    injected = b'{"adversarial": "keep"}\n'
+    original_exists = workspace_module._path_exists_no_follow
+    injected_once = False
+
+    def inject_after_preflight(path: Path) -> bool:
+        nonlocal injected_once
+        exists = original_exists(path)
+        if path == manifest_path and not injected_once:
+            manifest_path.write_bytes(injected)
+            injected_once = True
+        return exists
+
+    monkeypatch.setattr(
+        workspace_module, "_path_exists_no_follow", inject_after_preflight
+    )
+
+    with pytest.raises(WorkspaceIntegrityError, match="manifest|发布|保留"):
+        workspace.publish_snapshot("task-1", staging, manifest_for(staging))
+
+    assert manifest_path.read_bytes() == injected
+    assert (staging / "report.md").read_text(encoding="utf-8") == "facts"
+    assert list(workspace.snapshots_root.iterdir()) == []
+
+    with pytest.raises(WorkspaceIntegrityError, match="保留|manifest"):
+        workspace.publish_snapshot("task-1", staging, manifest_for(staging))
+    assert manifest_path.read_bytes() == injected
+
+    manifest_path.unlink()
+    snapshot = workspace.publish_snapshot("task-1", staging, manifest_for(staging))
+    assert workspace.verify_snapshot(snapshot.id).verified is True
