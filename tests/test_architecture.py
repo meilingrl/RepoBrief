@@ -39,9 +39,32 @@ def test_domain_and_application_have_no_outward_dependencies():
                     "tkinter",
                 }, (path, dependency)
                 if dependency.startswith("repobrief."):
-                    allowed = (
-                        {"domain"} if layer == "domain" else {"domain", "application"}
-                    )
+                    allowed = {"domain"} if layer == "domain" else {
+                        "domain",
+                        "application",
+                    }
+                    assert dependency.split(".")[1] in allowed, (path, dependency)
+
+
+def test_desktop_application_has_no_transport_or_storage_dependencies():
+    desktop_application = PACKAGE / "application" / "desktop"
+    assert desktop_application.is_dir()
+
+    forbidden = {"fastapi", "sqlite3", "keyring", "subprocess", "uvicorn"}
+    for path in desktop_application.rglob("*.py"):
+        assert not {item.split(".")[0] for item in imports(path)} & forbidden
+
+
+def test_desktop_package_dependency_boundaries():
+    boundaries = {
+        PACKAGE / "api": {"domain", "application"},
+        PACKAGE / "adapters" / "desktop": {"domain", "application"},
+        PACKAGE / "application" / "desktop": {"domain", "application"},
+    }
+    for package, allowed in boundaries.items():
+        for path in package.rglob("*.py"):
+            for dependency in imports(path):
+                if dependency.startswith("repobrief."):
                     assert dependency.split(".")[1] in allowed, (path, dependency)
 
 
