@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import RLock
 from uuid import UUID, uuid4
 
 from repobrief.application.desktop.models import (
@@ -83,15 +84,17 @@ class SqliteTaskStore:
     def __init__(self, path: str | Path) -> None:
         database_path = Path(path)
         database_path.parent.mkdir(parents=True, exist_ok=True)
-        self._connection = sqlite3.connect(
-            database_path,
-            isolation_level=None,
-            check_same_thread=False,
-        )
-        self._connection.row_factory = sqlite3.Row
-        self._connection.execute("PRAGMA foreign_keys = ON")
-        self._connection.execute("PRAGMA busy_timeout = 5000")
-        self._migrate()
+        self._connection_lock = RLock()
+        with self._connection_lock:
+            self._connection = sqlite3.connect(
+                database_path,
+                isolation_level=None,
+                check_same_thread=False,
+            )
+            self._connection.row_factory = sqlite3.Row
+            self._connection.execute("PRAGMA foreign_keys = ON")
+            self._connection.execute("PRAGMA busy_timeout = 5000")
+            self._migrate()
 
     def create_task(self, task: TaskRecord) -> TaskRecord:
         """Insert a new task record and return its safe persisted representation."""
@@ -113,17 +116,19 @@ class SqliteTaskStore:
         """Return one task by its opaque UUID or ``None`` when it is absent."""
 
         self._validate_uuid4(task_id, "任务 ID")
-        row = self._connection.execute(
-            "SELECT * FROM tasks WHERE id = ?", (task_id,)
-        ).fetchone()
+        with self._connection_lock:
+            row = self._connection.execute(
+                "SELECT * FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
         return None if row is None else self._task_from_row(row)
 
     def list_tasks(self) -> list[TaskRecord]:
         """List stored tasks from most recently updated to oldest."""
 
-        rows = self._connection.execute(
-            "SELECT * FROM tasks ORDER BY updated_at DESC, id DESC"
-        ).fetchall()
+        with self._connection_lock:
+            rows = self._connection.execute(
+                "SELECT * FROM tasks ORDER BY updated_at DESC, id DESC"
+            ).fetchall()
         return [self._task_from_row(row) for row in rows]
 
     def update_task(self, task: TaskRecord) -> TaskRecord:
@@ -176,14 +181,15 @@ class SqliteTaskStore:
         """List retained events in chronological order."""
 
         self._validate_uuid4(task_id, "任务 ID")
-        rows = self._connection.execute(
-            """
-            SELECT * FROM task_events
-            WHERE task_id = ?
-            ORDER BY occurred_at ASC, sequence ASC
-            """,
-            (task_id,),
-        ).fetchall()
+        with self._connection_lock:
+            rows = self._connection.execute(
+                """
+                SELECT * FROM task_events
+                WHERE task_id = ?
+                ORDER BY occurred_at ASC, sequence ASC
+                """,
+                (task_id,),
+            ).fetchall()
         return [self._event_from_row(row) for row in rows]
 
     def upsert_snapshot(self, snapshot: SnapshotRecord) -> SnapshotRecord:
@@ -221,28 +227,29 @@ class SqliteTaskStore:
                 "UPDATE tasks SET snapshot_id = ? WHERE id = ?",
                 (snapshot.id, snapshot.task_id),
             )
-        return self._snapshot_from_row(
-            self._connection.execute(
+        with self._connection_lock:
+            row = self._connection.execute(
                 "SELECT * FROM snapshots WHERE id = ?", (snapshot.id,)
             ).fetchone()
-        )
+        return self._snapshot_from_row(row)
 
     def list_snapshots(self, task_id: str | None = None) -> list[SnapshotRecord]:
         """List snapshot indexes, optionally scoped to one task."""
 
-        if task_id is None:
-            rows = self._connection.execute(
-                "SELECT * FROM snapshots ORDER BY created_at DESC, id DESC"
-            ).fetchall()
-        else:
-            self._validate_uuid4(task_id, "任务 ID")
-            rows = self._connection.execute(
-                """
-                SELECT * FROM snapshots WHERE task_id = ?
-                ORDER BY created_at DESC, id DESC
-                """,
-                (task_id,),
-            ).fetchall()
+        with self._connection_lock:
+            if task_id is None:
+                rows = self._connection.execute(
+                    "SELECT * FROM snapshots ORDER BY created_at DESC, id DESC"
+                ).fetchall()
+            else:
+                self._validate_uuid4(task_id, "任务 ID")
+                rows = self._connection.execute(
+                    """
+                    SELECT * FROM snapshots WHERE task_id = ?
+                    ORDER BY created_at DESC, id DESC
+                    """,
+                    (task_id,),
+                ).fetchall()
         return [self._snapshot_from_row(row) for row in rows]
 
     def mark_active_tasks_interrupted(self, now: datetime) -> list[str]:
@@ -282,14 +289,15 @@ class SqliteTaskStore:
 
     @contextmanager
     def _write_transaction(self) -> Iterator[sqlite3.Connection]:
-        self._connection.execute("BEGIN IMMEDIATE")
-        try:
-            yield self._connection
-        except BaseException:
-            self._connection.rollback()
-            raise
-        else:
-            self._connection.commit()
+        with self._connection_lock:
+            self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._connection
+            except BaseException:
+                self._connection.rollback()
+                raise
+            else:
+                self._connection.commit()
 
     def _migrate(self) -> None:
         with self._write_transaction() as connection:

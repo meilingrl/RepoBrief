@@ -1,8 +1,12 @@
 """Integration tests for the desktop SQLite task index."""
 
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from threading import Event
 from uuid import uuid4
 
 import pytest
@@ -46,6 +50,70 @@ def event(
         occurred_at=occurred_at,
         message=message,
     )
+
+
+class _BlockingEventStore(SqliteTaskStore):
+    """Hold one real event write open while another operation reaches the store."""
+
+    def __init__(self, *args, **kwargs):
+        self.write_entered = Event()
+        self.release_write = Event()
+        self.competing_write_entered = Event()
+        super().__init__(*args, **kwargs)
+
+    @contextmanager
+    def _write_transaction(self):
+        if self.write_entered.is_set():
+            self.competing_write_entered.set()
+        with super()._write_transaction() as connection:
+            yield connection
+
+    def _insert_event(self, connection, item):
+        super()._insert_event(connection, item)
+        self.write_entered.set()
+        assert self.release_write.wait(timeout=5)
+
+
+def test_concurrent_writes_serialize_use_of_the_shared_connection(tmp_path):
+    store = _BlockingEventStore(tmp_path / "index.sqlite3")
+    record = task()
+    store.create_task(record)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first_write = executor.submit(store.append_event, event(record.id))
+        assert store.write_entered.wait(timeout=5)
+        second_write = executor.submit(store.append_event, event(record.id))
+        try:
+            assert store.competing_write_entered.wait(timeout=5)
+            with pytest.raises(FutureTimeoutError):
+                second_write.result(timeout=0.2)
+        finally:
+            store.release_write.set()
+
+        first_write.result()
+        second_write.result()
+
+    assert len(store.list_events(record.id)) == 2
+
+
+def test_reads_wait_for_an_active_write_transaction_on_the_shared_connection(tmp_path):
+    store = _BlockingEventStore(tmp_path / "index.sqlite3")
+    record = task()
+    pending_event = event(record.id)
+    store.create_task(record)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        write = executor.submit(store.append_event, pending_event)
+        assert store.write_entered.wait(timeout=5)
+        read = executor.submit(store.list_events, record.id)
+        try:
+            with pytest.raises(FutureTimeoutError):
+                read.result(timeout=0.2)
+        finally:
+            store.release_write.set()
+
+        write.result()
+        assert read.result() == [pending_event]
 
 
 def test_reopen_marks_non_terminal_task_interrupted_and_keeps_events(tmp_path):
