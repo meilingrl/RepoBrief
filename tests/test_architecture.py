@@ -7,6 +7,23 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "repobrief"
+REQUIRED_BACKEND_PINS = {
+    "fastapi==0.141.1",
+    "uvicorn==0.52.4",
+    "keyring==25.7.0",
+    "httpx==0.28.1",
+}
+FORBIDDEN_ARCHITECTURE_DEPENDENCIES = {
+    "fastapi",
+    "httpx",
+    "requests",
+    "sqlite3",
+    "keyring",
+    "subprocess",
+    "uvicorn",
+    "matplotlib",
+    "tkinter",
+}
 
 
 def imports(path: Path) -> set[str]:
@@ -24,25 +41,36 @@ def imports(path: Path) -> set[str]:
     return result
 
 
+def test_backend_dependencies_are_exactly_pinned_in_runtime_and_dev_requirements():
+    for requirements_name in ("requirements.txt", "requirements-dev.txt"):
+        requirements = ROOT / requirements_name
+        declared = {
+            line.strip()
+            for line in requirements.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        }
+        assert REQUIRED_BACKEND_PINS <= declared, requirements
+
+
 def test_domain_and_application_have_no_outward_dependencies():
     for layer in ("domain", "application"):
         for path in (PACKAGE / layer).rglob("*.py"):
             for dependency in imports(path):
                 assert dependency.split(".")[0] not in {
-                    "requests",
-                    "matplotlib",
+                    *FORBIDDEN_ARCHITECTURE_DEPENDENCIES,
                     "argparse",
-                    "subprocess",
-                    "fastapi",
                     "collect",
                     "analyze",
-                    "tkinter",
                 }, (path, dependency)
                 if dependency.startswith("repobrief."):
-                    allowed = {"domain"} if layer == "domain" else {
-                        "domain",
-                        "application",
-                    }
+                    allowed = (
+                        {"domain"}
+                        if layer == "domain"
+                        else {
+                            "domain",
+                            "application",
+                        }
+                    )
                     assert dependency.split(".")[1] in allowed, (path, dependency)
 
 
@@ -50,9 +78,33 @@ def test_desktop_application_has_no_transport_or_storage_dependencies():
     desktop_application = PACKAGE / "application" / "desktop"
     assert desktop_application.is_dir()
 
-    forbidden = {"fastapi", "sqlite3", "keyring", "subprocess", "uvicorn"}
+    forbidden = FORBIDDEN_ARCHITECTURE_DEPENDENCIES
     for path in desktop_application.rglob("*.py"):
         assert not {item.split(".")[0] for item in imports(path)} & forbidden
+
+
+def test_desktop_boundaries_do_not_load_forbidden_dependencies():
+    script = """
+import importlib
+import sys
+
+loaded_before = {name.split(".")[0] for name in sys.modules}
+
+for package_name in ("repobrief.api", "repobrief.application.desktop", "repobrief.adapters.desktop"):
+    importlib.import_module(package_name)
+
+loaded_after = {name.split(".")[0] for name in sys.modules}
+for dependency in FORBIDDEN_DEPENDENCIES:
+    assert dependency not in loaded_after - loaded_before, dependency
+""".replace("FORBIDDEN_DEPENDENCIES", repr(sorted(FORBIDDEN_ARCHITECTURE_DEPENDENCIES)))
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_desktop_package_dependency_boundaries():
