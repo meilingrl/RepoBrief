@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from inspect import Parameter, signature
 from multiprocessing import Event, get_context
 from pathlib import Path
 from threading import Event as ThreadEvent
@@ -13,7 +14,12 @@ from repobrief.adapters.desktop.worker import (
     DesktopWorker,
     WorkerAlreadyRunningError,
 )
-from repobrief.application.desktop.models import TaskRecord, TaskRequest
+from repobrief.application.desktop.models import (
+    SnapshotRecord,
+    TaskEvent,
+    TaskRecord,
+    TaskRequest,
+)
 from repobrief.application.desktop.ports import (
     ProgressEvent,
     TaskStore,
@@ -345,17 +351,35 @@ def test_worker_keeps_workspace_in_parent_and_forwards_private_handoff(
 
 def test_task_store_protocol_matches_task4_sqlite_store(tmp_path: Path) -> None:
     store = SqliteTaskStore(tmp_path / "index.sqlite3")
-    protocol_methods = {
-        name
-        for name, value in TaskStore.__dict__.items()
-        if callable(value) and not name.startswith("_")
-    }
+    record = task()
+    event = TaskEvent(
+        task_id=record.id,
+        phase="collecting",
+        occurred_at=record.updated_at,
+    )
+    snapshot = SnapshotRecord(
+        task_id=record.id,
+        verified=True,
+        created_at=record.updated_at,
+    )
+    list_events_parameters = tuple(signature(TaskStore.list_events).parameters.values())
+    list_events_arguments = (
+        record.id,
+        *(
+            parameter.default
+            for parameter in list_events_parameters[2:]
+            if parameter.default is not Parameter.empty
+        ),
+    )
 
-    missing_methods = {
-        name for name in protocol_methods if not callable(getattr(store, name, None))
-    }
-
-    assert missing_methods == set()
+    assert store.create_task(record) == record
+    assert store.get_task(record.id) == record
+    assert store.list_tasks() == [record]
+    assert store.update_task(record) == record
+    assert store.append_event(event) is None
+    assert store.list_events(*list_events_arguments) == [event]
+    assert store.upsert_snapshot(snapshot) == snapshot
+    assert store.mark_active_tasks_interrupted(record.updated_at) == [record.id]
 
 
 def test_worker_safely_reports_a_parent_manifest_failure(tmp_path: Path) -> None:
