@@ -8,18 +8,20 @@ from multiprocessing import get_context
 from multiprocessing.context import BaseContext
 from multiprocessing.process import BaseProcess
 from multiprocessing.queues import Queue
+from pathlib import Path
 from queue import Empty
 from threading import RLock, Thread
-from typing import Any
+from typing import Any, TypeAlias
 
 from repobrief.application.desktop.models import TaskRecord
 from repobrief.application.desktop.ports import (
     WorkerCallback,
     WorkerMessage,
     WorkerOutcome,
+    WorkerOutcomeStatus,
     Workspace,
 )
-from repobrief.application.models import ProgressEvent
+from repobrief.application.models import ProgressEvent, ReportRequest, ReportResult
 from repobrief.application.report import ReportBackend, ReportCancelled, ReportService
 
 
@@ -27,61 +29,62 @@ class WorkerAlreadyRunningError(RuntimeError):
     """Raised when a second desktop worker is requested while one is active."""
 
 
+@dataclass(frozen=True)
+class _ProcessOutcome:
+    """Terminal result sent from the child without workspace capabilities."""
+
+    status: WorkerOutcomeStatus
+    result: ReportResult | None = None
+
+    def __post_init__(self) -> None:
+        success = self.status in {"completed", "partial"}
+        if success != (self.result is not None):
+            raise ValueError("process outcome result must match terminal status")
+
+
+_ProcessMessage: TypeAlias = ProgressEvent | _ProcessOutcome
+
+
 @dataclass
 class _ActiveWorker:
-    task_id: str
+    task: TaskRecord
+    staging_dir: Path
     process: BaseProcess
     cancelled: Any
-    messages: Queue[WorkerMessage]
+    messages: Queue[_ProcessMessage]
     cancellation_requested: bool = False
 
 
 def _run_report_process(
-    task: TaskRecord,
+    request: ReportRequest,
     backend_factory: Callable[[], ReportBackend],
-    workspace: Workspace,
     cancelled: Any,
-    messages: Queue[WorkerMessage],
+    messages: Queue[_ProcessMessage],
 ) -> None:
-    """Run the synchronous use case and exchange only safe typed messages."""
+    """Run the report with only picklable request and process-boundary values."""
 
     def forward(event: ProgressEvent) -> None:
         messages.put(ProgressEvent(event.phase, event.repository))
 
     try:
-        staging_dir = workspace.task_staging(task.id)
         result = ReportService(backend_factory()).run(
-            workspace.report_request_for(task),
+            request,
             on_progress=forward,
             is_cancelled=cancelled.is_set,
         )
     except ReportCancelled:
-        messages.put(WorkerOutcome("cancelled"))
+        messages.put(_ProcessOutcome("cancelled"))
     except Exception:  # noqa: BLE001 - process failures become a safe terminal fact.
-        messages.put(WorkerOutcome("failed"))
+        messages.put(_ProcessOutcome("failed"))
     else:
         if cancelled.is_set():
-            messages.put(WorkerOutcome("cancelled"))
+            messages.put(_ProcessOutcome("cancelled"))
         elif result.status == "complete":
-            messages.put(
-                WorkerOutcome(
-                    "completed",
-                    result=result,
-                    staging_dir=staging_dir,
-                    manifest=workspace.manifest_for(task, result, staging_dir),
-                )
-            )
+            messages.put(_ProcessOutcome("completed", result))
         elif result.status == "partial":
-            messages.put(
-                WorkerOutcome(
-                    "partial",
-                    result=result,
-                    staging_dir=staging_dir,
-                    manifest=workspace.manifest_for(task, result, staging_dir),
-                )
-            )
+            messages.put(_ProcessOutcome("partial", result))
         else:
-            messages.put(WorkerOutcome("failed"))
+            messages.put(_ProcessOutcome("failed"))
 
 
 class DesktopWorker:
@@ -106,19 +109,20 @@ class DesktopWorker:
         with self._lock:
             if self._active is not None:
                 raise WorkerAlreadyRunningError("a desktop worker is already active")
+            staging_dir = self._workspace.task_staging(task.id)
+            request = self._workspace.report_request_for(task)
             cancelled = self._context.Event()
-            messages: Queue[WorkerMessage] = self._context.Queue()
+            messages: Queue[_ProcessMessage] = self._context.Queue()
             process = self._context.Process(
                 target=_run_report_process,
                 args=(
-                    task,
+                    request,
                     self._backend_factory,
-                    self._workspace,
                     cancelled,
                     messages,
                 ),
             )
-            active = _ActiveWorker(task.id, process, cancelled, messages)
+            active = _ActiveWorker(task, staging_dir, process, cancelled, messages)
             self._active = active
             try:
                 process.start()
@@ -136,7 +140,7 @@ class DesktopWorker:
 
         with self._lock:
             active = self._active
-            if active is None or active.task_id != task_id:
+            if active is None or active.task.id != task_id:
                 return
             active.cancellation_requested = True
             active.cancelled.set()
@@ -150,7 +154,7 @@ class DesktopWorker:
             except Empty:
                 if active.process.is_alive():
                     continue
-                self._finish(active, callback, WorkerOutcome("failed"))
+                self._finish(active, callback, _ProcessOutcome("failed"))
                 return
 
             if isinstance(message, ProgressEvent):
@@ -167,12 +171,41 @@ class DesktopWorker:
         self,
         active: _ActiveWorker,
         callback: WorkerCallback,
-        outcome: WorkerOutcome,
+        process_outcome: _ProcessOutcome,
     ) -> None:
+        active.process.join()
+        terminal_outcome: WorkerOutcome | None = None
         with self._lock:
             if self._active is not active:
                 return
-        active.process.join()
+            if active.cancellation_requested:
+                self._active = None
+                terminal_outcome = WorkerOutcome("cancelled")
+            elif process_outcome.status not in {"completed", "partial"}:
+                self._active = None
+                terminal_outcome = WorkerOutcome(process_outcome.status)
+
+        if terminal_outcome is not None:
+            self._notify(callback, terminal_outcome)
+            return
+
+        try:
+            result = process_outcome.result
+            if result is None:
+                raise ValueError("successful process outcome must retain a result")
+            outcome = WorkerOutcome(
+                process_outcome.status,
+                result=result,
+                staging_dir=active.staging_dir,
+                manifest=self._workspace.manifest_for(
+                    active.task,
+                    result,
+                    active.staging_dir,
+                ),
+            )
+        except Exception:  # noqa: BLE001 - parent handoff failures are terminal facts.
+            outcome = WorkerOutcome("failed")
+
         with self._lock:
             if self._active is not active:
                 return

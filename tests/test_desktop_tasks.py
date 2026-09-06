@@ -8,12 +8,17 @@ from time import monotonic, sleep
 
 import pytest
 
+from repobrief.adapters.desktop.sqlite_store import SqliteTaskStore
 from repobrief.adapters.desktop.worker import (
     DesktopWorker,
     WorkerAlreadyRunningError,
 )
 from repobrief.application.desktop.models import TaskRecord, TaskRequest
-from repobrief.application.desktop.ports import ProgressEvent, WorkerOutcome
+from repobrief.application.desktop.ports import (
+    ProgressEvent,
+    TaskStore,
+    WorkerOutcome,
+)
 from repobrief.application.models import DatasetSummary, ReportRequest, ReportResult
 from repobrief.application.report import ReportCancelled, ReportService
 
@@ -136,6 +141,23 @@ class ControlledWorkspace:
             "task_id": task.id,
             "files": [{"path": "output/report.md"}],
         }
+
+
+class ParentOnlyWorkspace(ControlledWorkspace):
+    """Fails if a spawned child attempts to serialize parent workspace state."""
+
+    def __getstate__(self) -> object:
+        raise AssertionError("workspace must remain in the parent process")
+
+
+class FailingManifestWorkspace(ParentOnlyWorkspace):
+    def manifest_for(
+        self,
+        task: TaskRecord,
+        result: ReportResult,
+        staging: Path,
+    ) -> dict[str, object]:
+        raise RuntimeError("manifest verification failed")
 
 
 def task() -> TaskRecord:
@@ -282,6 +304,83 @@ def test_successful_worker_outcome_keeps_controlled_result_and_handoff(
         for message in received
         if isinstance(message, ProgressEvent)
     )
+
+
+def test_worker_keeps_workspace_in_parent_and_forwards_private_handoff(
+    tmp_path: Path,
+) -> None:
+    workspace = ParentOnlyWorkspace(tmp_path)
+    worker = DesktopWorker(
+        backend_factory=CompleteBackendFactory(),
+        workspace=workspace,
+        context=get_context("spawn"),
+    )
+    received: list[ProgressEvent | WorkerOutcome] = []
+    terminal = ThreadEvent()
+    record = task()
+
+    def on_message(message: ProgressEvent | WorkerOutcome) -> None:
+        received.append(message)
+        if isinstance(message, WorkerOutcome):
+            terminal.set()
+
+    worker.start(record, on_message)
+
+    assert terminal.wait(timeout=10)
+    outcome = next(
+        message for message in received if isinstance(message, WorkerOutcome)
+    )
+    assert outcome.status == "completed"
+    assert outcome.staging_dir == workspace.task_staging(record.id)
+    assert outcome.manifest == {
+        "task_id": record.id,
+        "files": [{"path": "output/report.md"}],
+    }
+    assert all(
+        message.selection_path is None
+        for message in received
+        if isinstance(message, ProgressEvent)
+    )
+
+
+def test_task_store_protocol_matches_task4_sqlite_store(tmp_path: Path) -> None:
+    store = SqliteTaskStore(tmp_path / "index.sqlite3")
+    protocol_methods = {
+        name
+        for name, value in TaskStore.__dict__.items()
+        if callable(value) and not name.startswith("_")
+    }
+
+    missing_methods = {
+        name for name in protocol_methods if not callable(getattr(store, name, None))
+    }
+
+    assert missing_methods == set()
+
+
+def test_worker_safely_reports_a_parent_manifest_failure(tmp_path: Path) -> None:
+    worker = DesktopWorker(
+        backend_factory=CompleteBackendFactory(),
+        workspace=FailingManifestWorkspace(tmp_path),
+        context=get_context("spawn"),
+    )
+    received: list[ProgressEvent | WorkerOutcome] = []
+    terminal = ThreadEvent()
+
+    def on_message(message: ProgressEvent | WorkerOutcome) -> None:
+        received.append(message)
+        if isinstance(message, WorkerOutcome):
+            terminal.set()
+
+    worker.start(task(), on_message)
+
+    assert terminal.wait(timeout=10)
+    assert [
+        message.phase for message in received if isinstance(message, ProgressEvent)
+    ] == ["collecting", "collected", "analyzing", "completed"]
+    assert [
+        message.status for message in received if isinstance(message, WorkerOutcome)
+    ] == ["failed"]
 
 
 def test_worker_keeps_active_slot_until_terminal_child_is_joined(

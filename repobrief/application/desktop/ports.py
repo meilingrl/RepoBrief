@@ -16,7 +16,6 @@ from repobrief.application.desktop.models import (
 from repobrief.application.models import ProgressEvent, ReportRequest, ReportResult
 
 WorkerOutcomeStatus = Literal["completed", "partial", "failed", "cancelled"]
-SuccessfulWorkerOutcomeStatus = Literal["completed", "partial"]
 
 
 @dataclass(frozen=True)
@@ -68,13 +67,6 @@ class TaskStore(Protocol):
     ) -> list[TaskEvent]: ...
 
     def upsert_snapshot(self, snapshot: SnapshotRecord) -> SnapshotRecord: ...
-
-    def complete_with_snapshot(
-        self,
-        task_id: str,
-        state: SuccessfulWorkerOutcomeStatus,
-        snapshot: SnapshotRecord,
-    ) -> TaskRecord: ...
 
     def mark_active_tasks_interrupted(self, now: datetime) -> list[str]: ...
 
