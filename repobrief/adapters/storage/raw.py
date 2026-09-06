@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import secrets
 import tempfile
 from datetime import datetime, timezone
@@ -61,6 +62,30 @@ def sha256_file(path: Path) -> str:
     except OSError as error:
         raise LocalDataError(f"无法计算文件哈希：{path}") from error
     return digest.hexdigest()
+
+
+def manifest_file_hashes(manifest: dict[str, Any]) -> dict[str, list[str]]:
+    """Extract original raw file hashes without changing the raw manifest."""
+
+    datasets = manifest.get("datasets")
+    if not isinstance(datasets, dict):
+        return {}
+    result: dict[str, list[str]] = {}
+    for name, dataset in datasets.items():
+        if not isinstance(name, str) or not isinstance(dataset, dict):
+            continue
+        files = dataset.get("files")
+        if not isinstance(files, list):
+            continue
+        hashes = [
+            entry["sha256"]
+            for entry in files
+            if isinstance(entry, dict)
+            and isinstance(entry.get("sha256"), str)
+            and re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])
+        ]
+        result[name] = hashes
+    return result
 
 
 def canonical_hash(data: dict[str, Any], length: int = 12) -> str:

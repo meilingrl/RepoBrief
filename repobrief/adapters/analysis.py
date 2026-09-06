@@ -21,6 +21,7 @@ from repobrief.adapters.storage.analysis import (
     unique_analysis_id,
     write_dataframe,
 )
+from repobrief.adapters.storage.raw import manifest_file_hashes
 from repobrief.application.analysis import prepare_analysis
 from repobrief.domain.analysis_rules import (
     format_utc,
@@ -93,6 +94,15 @@ def analyze_selection(
         "requested_to_exclusive": format_utc(context["requested_to_exclusive"]),
         "collected_at": format_utc(context["collected_at"]),
         "data_source": context["selection"]["data_source"],
+        "raw_manifest_schema_version": context["manifest"]["manifest_schema_version"],
+        "raw_hashes": manifest_file_hashes(context["manifest"]),
+        "actual_budget": {"max_pages": context["manifest"]["max_pages"]},
+        "triggered_limits": [
+            {"dataset": name, "name": "max_pages"}
+            for name, dataset in context["manifest"]["datasets"].items()
+            if isinstance(dataset, dict)
+            and dataset.get("stop_reason") == "max_pages_reached"
+        ],
         "input": {
             "manifest": context["selection"]["manifest"],
             "manifest_sha256": context["manifest_sha256"],
