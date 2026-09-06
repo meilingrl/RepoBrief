@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,28 @@ def sha256(path: Path) -> str:
     """Return the independently calculated SHA-256 for one fixture file."""
 
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def canonical_json_bytes(value: Any, *, allow_nan: bool = False) -> bytes:
+    """Encode one fixture using the manifest's required physical JSON form."""
+
+    return json.dumps(
+        value,
+        ensure_ascii=True,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=allow_nan,
+    ).encode("utf-8")
+
+
+def allow_owner_write(path: Path) -> None:
+    """Let a test simulate a same-UID actor that deliberately bypasses sealing."""
+
+    details = path.lstat()
+    mode = stat.S_IMODE(details.st_mode) | stat.S_IRUSR | stat.S_IWUSR
+    if stat.S_ISDIR(details.st_mode):
+        mode |= stat.S_IXUSR
+    path.chmod(mode, follow_symlinks=False)
 
 
 def manifest_for(staging: Path) -> dict[str, object]:
@@ -74,14 +97,17 @@ def rewrite_manifest(
         manifest.pop(remove, None)
     if update is not None:
         manifest.update(update)
-    encoded = json.dumps(
-        manifest, ensure_ascii=True, sort_keys=True, separators=(",", ":")
-    ).encode("utf-8")
+    try:
+        encoded = canonical_json_bytes(manifest)
+    except ValueError:
+        encoded = canonical_json_bytes(manifest, allow_nan=True)
     manifest["manifest_sha256"] = hashlib.sha256(encoded).hexdigest()
-    manifest_path.write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    allow_owner_write(manifest_path)
+    try:
+        manifest_bytes = canonical_json_bytes(manifest)
+    except ValueError:
+        manifest_bytes = canonical_json_bytes(manifest, allow_nan=True)
+    manifest_path.write_bytes(manifest_bytes)
 
 
 @pytest.mark.parametrize("managed_child", ["staging", "snapshots", "exports", "trash"])
@@ -193,6 +219,7 @@ def test_tampered_evidence_returns_unverified_without_deleting_snapshot(
     (staging / "report.md").write_text("facts", encoding="utf-8")
     snapshot = workspace.publish_snapshot("task-1", staging, manifest_for(staging))
     report = workspace.snapshot_paths(snapshot.id).root / "report.md"
+    allow_owner_write(report)
     report.write_text("tampered facts", encoding="utf-8")
 
     verification = workspace.verify_snapshot(snapshot.id)
@@ -286,11 +313,10 @@ def test_rehashed_manifest_rejects_undeclared_top_level_and_file_fields(
     manifest["authorization"] = {"token": "secret"}
     manifest["files"][0]["headers"] = {"authorization": "secret"}
     manifest.pop("manifest_sha256")
-    encoded = json.dumps(
-        manifest, ensure_ascii=True, sort_keys=True, separators=(",", ":")
-    ).encode("utf-8")
+    encoded = canonical_json_bytes(manifest)
     manifest["manifest_sha256"] = hashlib.sha256(encoded).hexdigest()
-    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    allow_owner_write(manifest_path)
+    manifest_path.write_bytes(canonical_json_bytes(manifest))
 
     assert workspace.verify_snapshot(snapshot_id).verified is False
     assert manifest_path.exists()
@@ -303,6 +329,7 @@ def test_malformed_manifest_returns_unverified_and_retains_snapshot(
     workspace = DesktopWorkspace(tmp_path)
     snapshot_id, snapshot_root = publish_fixture(workspace)
     manifest_path = workspace.snapshot_paths(snapshot_id).manifest
+    allow_owner_write(manifest_path)
     manifest_path.write_bytes(manifest_bytes)
 
     verification = workspace.verify_snapshot(snapshot_id)
@@ -334,6 +361,7 @@ def test_snapshot_fifo_makes_verification_fail_when_platform_supports_it(
         pytest.skip("FIFO creation is not supported on this platform")
     workspace = DesktopWorkspace(tmp_path)
     snapshot_id, snapshot_root = publish_fixture(workspace)
+    allow_owner_write(snapshot_root)
     try:
         os.mkfifo(snapshot_root / "unexpected.pipe")
     except (NotImplementedError, OSError) as error:
@@ -398,6 +426,7 @@ def test_export_refuses_declared_file_swapped_to_symlink_after_verification(
 
     def verify_then_swap(value: str):
         verification = real_verify(value)
+        allow_owner_write(snapshot_root)
         report.unlink()
         report.symlink_to(outside)
         return verification
@@ -463,7 +492,9 @@ def test_export_refuses_unverified_snapshot_without_creating_destination(
 ) -> None:
     workspace = DesktopWorkspace(tmp_path)
     snapshot_id, snapshot_root = publish_fixture(workspace)
-    (snapshot_root / "report.md").write_text("tampered", encoding="utf-8")
+    report = snapshot_root / "report.md"
+    allow_owner_write(report)
+    report.write_text("tampered", encoding="utf-8")
 
     with pytest.raises(WorkspaceIntegrityError, match="校验"):
         workspace.export_snapshot(snapshot_id)
@@ -654,8 +685,10 @@ def test_export_nested_destination_symlink_swap_cannot_create_outside_evidence(
 def _write_duplicate_key(manifest_path: Path, original: str, duplicate: str) -> None:
     """Inject one physical duplicate key without changing the parsed mapping."""
 
-    text = manifest_path.read_text(encoding="utf-8")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    text = canonical_json_bytes(manifest).decode("utf-8")
     assert original in text
+    allow_owner_write(manifest_path)
     manifest_path.write_text(text.replace(original, duplicate, 1), encoding="utf-8")
 
 
@@ -668,8 +701,8 @@ def test_duplicate_top_level_key_with_credential_blocks_verification_and_export(
     discarded_credential = "Bearer discarded-credential-value"
     _write_duplicate_key(
         manifest_path,
-        '"branch": "main",',
-        f'"branch": "{discarded_credential}",\n  "branch": "main",',
+        '"branch":"main",',
+        f'"branch":"{discarded_credential}","branch":"main",',
     )
 
     verification = workspace.verify_snapshot(snapshot_id)
@@ -686,8 +719,8 @@ def test_duplicate_file_item_key_is_unverified(tmp_path: Path) -> None:
     snapshot_id, _ = publish_fixture(workspace)
     _write_duplicate_key(
         workspace.snapshot_paths(snapshot_id).manifest,
-        '"path": "report.md",',
-        '"path": "credentials=discarded",\n      "path": "report.md",',
+        '"path":"report.md",',
+        '"path":"credentials=discarded","path":"report.md",',
     )
 
     assert workspace.verify_snapshot(snapshot_id).verified is False
@@ -698,8 +731,8 @@ def test_duplicate_actual_budget_key_is_unverified(tmp_path: Path) -> None:
     snapshot_id, _ = publish_fixture(workspace)
     _write_duplicate_key(
         workspace.snapshot_paths(snapshot_id).manifest,
-        '"max_pages": 100',
-        '"max_pages": 1,\n    "max_pages": 100',
+        '"max_pages":100',
+        '"max_pages":1,"max_pages":100',
     )
 
     assert workspace.verify_snapshot(snapshot_id).verified is False
@@ -725,8 +758,8 @@ def test_duplicate_triggered_limit_key_is_unverified(tmp_path: Path) -> None:
     )
     _write_duplicate_key(
         manifest_path,
-        '"limit": 100,',
-        '"limit": 1,\n      "limit": 100,',
+        '"limit":100,',
+        '"limit":1,"limit":100,',
     )
 
     assert workspace.verify_snapshot(snapshot_id).verified is False
@@ -820,3 +853,329 @@ def test_manifest_sealing_never_overwrites_file_injected_after_preflight(
     manifest_path.unlink()
     snapshot = workspace.publish_snapshot("task-1", staging, manifest_for(staging))
     assert workspace.verify_snapshot(snapshot.id).verified is True
+
+
+def test_publish_revalidates_mutations_after_initial_verification_before_rename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    staging = workspace.task_staging("task-1")
+    report = staging / "report.md"
+    report.write_text("facts", encoding="utf-8")
+    original_verify = workspace._verify_directory_fd
+    verification_count = 0
+
+    def verify_then_mutate(*args: Any, **kwargs: Any):
+        nonlocal verification_count
+        verification = original_verify(*args, **kwargs)
+        verification_count += 1
+        if verification_count == 1:
+            report.write_text("changed after verification", encoding="utf-8")
+            undeclared = staging / "late" / "nested" / "undeclared.txt"
+            undeclared.parent.mkdir(parents=True)
+            undeclared.write_text("undeclared", encoding="utf-8")
+        return verification
+
+    monkeypatch.setattr(workspace, "_verify_directory_fd", verify_then_mutate)
+
+    with pytest.raises(WorkspaceIntegrityError, match="发布|校验|变化|证据"):
+        workspace.publish_snapshot("task-1", staging, manifest_for(staging))
+
+    assert report.read_text(encoding="utf-8") == "changed after verification"
+    assert (staging / "late" / "nested" / "undeclared.txt").exists()
+    assert not (staging / "snapshot-manifest.json").exists()
+    assert stat.S_IMODE(staging.stat().st_mode) & stat.S_IWUSR
+    assert list(workspace.snapshots_root.iterdir()) == []
+
+
+def test_publish_rejects_coherent_manifest_and_evidence_rewrite_after_verification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    staging = workspace.task_staging("task-1")
+    report = staging / "report.md"
+    report.write_text("facts", encoding="utf-8")
+    original_verify = workspace._verify_directory_fd
+    verification_count = 0
+
+    def verify_then_rewrite(*args: Any, **kwargs: Any):
+        nonlocal verification_count
+        verification = original_verify(*args, **kwargs)
+        verification_count += 1
+        if verification_count == 1:
+            report.write_text("coherently changed", encoding="utf-8")
+            manifest_path = staging / "snapshot-manifest.json"
+            changed_manifest = json.loads(manifest_path.read_bytes())
+            changed_manifest["files"][0]["sha256"] = sha256(report)
+            changed_manifest.pop("manifest_sha256")
+            changed_manifest["manifest_sha256"] = hashlib.sha256(
+                canonical_json_bytes(changed_manifest)
+            ).hexdigest()
+            manifest_path.write_bytes(canonical_json_bytes(changed_manifest))
+        return verification
+
+    monkeypatch.setattr(workspace, "_verify_directory_fd", verify_then_rewrite)
+
+    with pytest.raises(WorkspaceIntegrityError, match="发布|校验|变化|证据"):
+        workspace.publish_snapshot("task-1", staging, manifest_for(staging))
+
+    assert report.read_text(encoding="utf-8") == "coherently changed"
+    assert not (staging / "snapshot-manifest.json").exists()
+    assert list(workspace.snapshots_root.iterdir()) == []
+
+
+def test_publish_rejects_empty_nested_directory_added_after_verification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    staging = workspace.task_staging("task-1")
+    (staging / "report.md").write_text("facts", encoding="utf-8")
+    original_verify = workspace._verify_directory_fd
+    verification_count = 0
+
+    def verify_then_add_directory(*args: Any, **kwargs: Any):
+        nonlocal verification_count
+        verification = original_verify(*args, **kwargs)
+        verification_count += 1
+        if verification_count == 1:
+            (staging / "late" / "empty").mkdir(parents=True)
+        return verification
+
+    monkeypatch.setattr(workspace, "_verify_directory_fd", verify_then_add_directory)
+
+    with pytest.raises(WorkspaceIntegrityError, match="发布|校验|变化|证据"):
+        workspace.publish_snapshot("task-1", staging, manifest_for(staging))
+
+    assert (staging / "late" / "empty").is_dir()
+    assert not (staging / "snapshot-manifest.json").exists()
+    assert list(workspace.snapshots_root.iterdir()) == []
+
+
+def test_export_revalidates_nested_symlink_swap_after_temporary_verification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    staging = workspace.task_staging("task-1")
+    report = staging / "report.md"
+    nested = staging / "evidence" / "metrics.json"
+    nested.parent.mkdir()
+    report.write_text("facts", encoding="utf-8")
+    nested.write_text('{"score": 1}', encoding="utf-8")
+    manifest = manifest_for(staging)
+    manifest["files"] = [
+        {"path": "report.md", "sha256": sha256(report)},
+        {"path": "evidence/metrics.json", "sha256": sha256(nested)},
+    ]
+    snapshot = workspace.publish_snapshot("task-1", staging, manifest)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_file = outside / "not-evidence.txt"
+    outside_file.write_text("outside bytes", encoding="utf-8")
+    original_verify = workspace._verify_directory_fd
+    verification_count = 0
+
+    def verify_then_swap(*args: Any, **kwargs: Any):
+        nonlocal verification_count
+        verification = original_verify(*args, **kwargs)
+        verification_count += 1
+        if verification_count == 4:
+            temporary = next(
+                path
+                for path in workspace.exports_root.iterdir()
+                if path.name.startswith(f".{snapshot.id}.tmp-")
+            )
+            exported_nested = temporary / "evidence"
+            (exported_nested / "metrics.json").unlink()
+            exported_nested.rmdir()
+            exported_nested.symlink_to(outside, target_is_directory=True)
+        return verification
+
+    monkeypatch.setattr(workspace, "_verify_directory_fd", verify_then_swap)
+
+    with pytest.raises(WorkspaceIntegrityError, match="导出|校验|变化|符号链接"):
+        workspace.export_snapshot(snapshot.id)
+
+    assert not (workspace.exports_root / snapshot.id).exists()
+    assert not any(
+        path.name.startswith(f".{snapshot.id}.tmp-")
+        for path in workspace.exports_root.iterdir()
+    )
+    assert outside_file.read_text(encoding="utf-8") == "outside bytes"
+    assert list(outside.iterdir()) == [outside_file]
+
+
+def test_published_snapshot_and_export_trees_are_read_only(tmp_path: Path) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    snapshot_id, snapshot_root = publish_fixture(workspace)
+
+    exported = workspace.export_snapshot(snapshot_id)
+
+    for root in (snapshot_root, exported):
+        for path in (root, *root.rglob("*")):
+            assert stat.S_IMODE(path.lstat().st_mode) & 0o222 == 0
+
+
+def test_publish_rejects_hard_link_without_changing_outside_inode(
+    tmp_path: Path,
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    staging = workspace.task_staging("task-1")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside facts", encoding="utf-8")
+    outside_mode = stat.S_IMODE(outside.stat().st_mode)
+    try:
+        os.link(outside, staging / "report.md")
+    except (NotImplementedError, OSError) as error:
+        pytest.skip(f"hard links are not supported on this platform: {error}")
+
+    with pytest.raises(WorkspaceIntegrityError, match="链接|普通文件|证据"):
+        workspace.publish_snapshot("task-1", staging, manifest_for(staging))
+
+    assert outside.read_text(encoding="utf-8") == "outside facts"
+    assert stat.S_IMODE(outside.stat().st_mode) == outside_mode
+    assert not (staging / "snapshot-manifest.json").exists()
+    assert list(workspace.snapshots_root.iterdir()) == []
+
+
+def _replace_empty_directory_with_symlink(directory: Path, outside: Path) -> None:
+    directory.rmdir()
+    directory.symlink_to(outside, target_is_directory=True)
+
+
+def test_publish_returns_snapshot_after_commit_despite_post_rename_root_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    staging = workspace.task_staging("task-1")
+    (staging / "report.md").write_text("facts", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    original_rename = workspace_module._rename_no_replace
+
+    def rename_then_swap(*args: Any, **kwargs: Any) -> None:
+        original_rename(*args, **kwargs)
+        _replace_empty_directory_with_symlink(workspace.staging_root, outside)
+
+    monkeypatch.setattr(workspace_module, "_rename_no_replace", rename_then_swap)
+
+    snapshot = workspace.publish_snapshot("task-1", staging, manifest_for(staging))
+
+    snapshot_root = workspace.snapshot_paths(snapshot.id).root
+    assert snapshot.verified is True
+    assert (snapshot_root / "report.md").read_text(encoding="utf-8") == "facts"
+    assert list(outside.iterdir()) == []
+
+
+def test_export_returns_path_after_commit_despite_post_rename_root_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    snapshot_id, _ = publish_fixture(workspace)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    original_rename = workspace_module._rename_no_replace
+
+    def rename_then_swap(*args: Any, **kwargs: Any) -> None:
+        original_rename(*args, **kwargs)
+        _replace_empty_directory_with_symlink(workspace.staging_root, outside)
+
+    monkeypatch.setattr(workspace_module, "_rename_no_replace", rename_then_swap)
+
+    exported = workspace.export_snapshot(snapshot_id)
+
+    assert exported == workspace.exports_root / snapshot_id
+    assert (exported / "report.md").read_text(encoding="utf-8") == "facts"
+    assert list(outside.iterdir()) == []
+
+
+def test_trash_returns_path_after_commit_despite_post_rename_root_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    snapshot_id, snapshot_root = publish_fixture(workspace)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    original_rename = workspace_module._rename_no_replace
+
+    def rename_then_swap(*args: Any, **kwargs: Any) -> None:
+        original_rename(*args, **kwargs)
+        _replace_empty_directory_with_symlink(workspace.staging_root, outside)
+
+    monkeypatch.setattr(workspace_module, "_rename_no_replace", rename_then_swap)
+
+    trashed = workspace.move_snapshot_to_trash(snapshot_id)
+
+    assert trashed == workspace.trash_root / snapshot_id
+    assert not snapshot_root.exists()
+    assert (trashed / "report.md").read_text(encoding="utf-8") == "facts"
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("variant", ["whitespace", "order", "escaping"])
+def test_equivalent_noncanonical_manifest_bytes_are_unverified(
+    tmp_path: Path, variant: str
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    snapshot_id, _ = publish_fixture(workspace)
+    manifest_path = workspace.snapshot_paths(snapshot_id).manifest
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    canonical = canonical_json_bytes(manifest)
+    if variant == "whitespace":
+        changed = canonical + b"\n"
+    elif variant == "order":
+        changed = json.dumps(
+            dict(reversed(tuple(manifest.items()))),
+            ensure_ascii=True,
+            sort_keys=False,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    else:
+        changed = canonical.replace(b"owner/repo", b"owner\\/repo", 1)
+    assert changed != canonical
+    assert json.loads(changed) == manifest
+    allow_owner_write(manifest_path)
+    manifest_path.write_bytes(changed)
+
+    verification = workspace.verify_snapshot(snapshot_id)
+
+    assert verification.verified is False
+    assert manifest_path.read_bytes() == changed
+
+
+def test_published_manifest_uses_one_canonical_standard_json_encoding(
+    tmp_path: Path,
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    snapshot_id, _ = publish_fixture(workspace)
+    manifest_path = workspace.snapshot_paths(snapshot_id).manifest
+    manifest_bytes = manifest_path.read_bytes()
+
+    assert manifest_bytes == canonical_json_bytes(json.loads(manifest_bytes))
+
+
+def test_close_is_idempotent_and_closes_owned_descriptors(tmp_path: Path) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    owned_descriptors = (
+        workspace._root_fd,
+        *workspace._managed_root_fds.values(),
+    )
+
+    workspace.close()
+    workspace.close()
+
+    for descriptor in owned_descriptors:
+        assert descriptor is not None
+        with pytest.raises(OSError):
+            os.fstat(descriptor)
+    with pytest.raises(WorkspaceIntegrityError, match="描述符|workspace root"):
+        workspace.task_staging("task-1")
+
+
+def test_context_manager_closes_workspace_on_exit(tmp_path: Path) -> None:
+    with DesktopWorkspace(tmp_path / "workspace") as workspace:
+        staging = workspace.task_staging("task-1")
+        assert staging.exists()
+
+    with pytest.raises(WorkspaceIntegrityError, match="描述符|workspace root"):
+        workspace.task_staging("task-2")

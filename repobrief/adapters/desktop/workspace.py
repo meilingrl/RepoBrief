@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Self
 from uuid import uuid4
 
 from repobrief.application.desktop.models import SnapshotRecord
@@ -123,6 +123,7 @@ def _descriptor_operations_available() -> bool:
     if not bool(
         getattr(os, "O_DIRECTORY", 0)
         and getattr(os, "O_NOFOLLOW", 0)
+        and hasattr(os, "fchmod")
         and os.open in os.supports_dir_fd
         and os.mkdir in os.supports_dir_fd
         and os.rename in os.supports_dir_fd
@@ -270,6 +271,15 @@ def _entry_exists_at(parent_fd: int, name: str) -> bool:
     except OSError as error:
         raise WorkspaceIntegrityError(f"文件系统条目不可用：{name}") from error
     return True
+
+
+def _close_descriptor_quietly(descriptor: int | None) -> None:
+    if descriptor is None:
+        return
+    try:
+        os.close(descriptor)
+    except OSError:
+        pass
 
 
 def _rename_no_replace_at(
@@ -432,6 +442,23 @@ class DesktopWorkspace:
             raise
 
     def __del__(self) -> None:
+        self.close()
+
+    def __enter__(self) -> Self:
+        self._assert_managed_roots()
+        return self
+
+    def __exit__(
+        self,
+        _exc_type: object,
+        _exc_value: object,
+        _traceback: object,
+    ) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Release all workspace-owned descriptors; repeated calls are harmless."""
+
         self._close_descriptors()
 
     def _close_descriptors(self) -> None:
@@ -500,7 +527,8 @@ class DesktopWorkspace:
                     staging_parent_fd, task_id, "task staging"
                 )
                 manifest_identity: tuple[int, int] | None = None
-                published = False
+                finalization_started = False
+                committed = False
                 try:
                     files = self._validate_staging_evidence(
                         staging_path, manifest, root_fd=staging_fd
@@ -524,6 +552,7 @@ class DesktopWorkspace:
                         name=_MANIFEST_NAME,
                     )
                     loaded, manifest_bytes = self._read_manifest_fd(staging_fd)
+                    _, _, initial_tree_state = self._inventory_tree_fd(staging_fd)
                     verification = self._verify_directory_fd(
                         staging_fd,
                         loaded,
@@ -545,53 +574,51 @@ class DesktopWorkspace:
                         )
                         if _entry_exists_at(snapshots_fd, snapshot_id):
                             raise WorkspaceIntegrityError("生成的快照 ID 已存在")
-                        _rename_no_replace(
+
+                        finalization_started = True
+                        self._finalize_tree_read_only_fd(staging_fd)
+                        final_verification = self._verify_directory_fd(
+                            staging_fd,
+                            loaded,
+                            expected_snapshot_id=snapshot_id,
+                            expected_task_id=task_id,
+                            manifest_bytes=manifest_bytes,
+                            expected_tree_state=initial_tree_state,
+                        )
+                        if not final_verification.verified:
+                            raise WorkspaceIntegrityError(
+                                "提交边界的发布前快照校验失败"
+                            )
+                        self._require_same_managed_root_fd("staging", staging_parent_fd)
+                        self._require_entry_matches_fd(
+                            staging_parent_fd,
+                            task_id,
+                            staging_fd,
+                            "task staging",
+                        )
+                        self._rename_finalized_tree_no_replace(
+                            staging_fd,
                             staging_path,
                             final,
                             source_parent_fd=staging_parent_fd,
                             destination_parent_fd=snapshots_fd,
                             source_name=task_id,
                             destination_name=snapshot_id,
+                            require_read_only=True,
                         )
-                        try:
-                            self._assert_managed_roots()
-                            self._require_entry_matches_fd(
-                                snapshots_fd,
-                                snapshot_id,
-                                staging_fd,
-                                "published snapshot",
-                            )
-                            self._require_same_managed_root_fd(
-                                "snapshots", snapshots_fd
-                            )
-                            self._require_same_managed_root_fd(
-                                "staging", staging_parent_fd
-                            )
-                        except WorkspaceIntegrityError:
-                            try:
-                                _rename_no_replace_at(
-                                    snapshots_fd,
-                                    snapshot_id,
-                                    staging_parent_fd,
-                                    task_id,
-                                    destination=staging_path,
-                                )
-                            except OSError as rollback_error:
-                                raise WorkspaceIntegrityError(
-                                    "发布后受控目录发生变化且无法回滚"
-                                ) from rollback_error
-                            raise
-                    published = True
+                        committed = True
                 except WorkspaceIntegrityError:
                     raise
                 except OSError as error:
                     raise WorkspaceIntegrityError("无法原子发布桌面快照") from error
                 finally:
-                    if not published and manifest_identity is not None:
+                    if not committed and finalization_started:
+                        self._best_effort_make_tree_owner_writable_fd(staging_fd)
+                    if not committed and manifest_identity is not None:
                         self._best_effort_unlink_at_if_same(
                             staging_fd, _MANIFEST_NAME, manifest_identity
                         )
-                    os.close(staging_fd)
+                    _close_descriptor_quietly(staging_fd)
         except WorkspaceIntegrityError:
             raise
         except OSError as error:
@@ -659,6 +686,7 @@ class DesktopWorkspace:
         temporary = self.exports_root / temporary_name
         temporary_created = False
         temporary_identity: tuple[int, int] | None = None
+        finalization_started = False
         published = False
         try:
             with (
@@ -735,6 +763,7 @@ class DesktopWorkspace:
                     exported_manifest, exported_bytes = self._read_manifest_fd(
                         temporary_fd
                     )
+                    _, _, temporary_tree_state = self._inventory_tree_fd(temporary_fd)
                     temporary_verification = self._verify_directory_fd(
                         temporary_fd,
                         exported_manifest,
@@ -758,47 +787,47 @@ class DesktopWorkspace:
                     self._require_same_managed_root_fd("snapshots", snapshots_fd)
                     if _entry_exists_at(exports_fd, snapshot_id):
                         raise WorkspaceIntegrityError("导出目录已存在，不覆盖既有导出")
-                    _rename_no_replace(
+
+                    finalization_started = True
+                    self._finalize_tree_read_only_fd(temporary_fd)
+                    final_temporary_verification = self._verify_directory_fd(
+                        temporary_fd,
+                        exported_manifest,
+                        expected_snapshot_id=snapshot_id,
+                        manifest_bytes=exported_bytes,
+                        expected_tree_state=temporary_tree_state,
+                    )
+                    if not final_temporary_verification.verified:
+                        raise WorkspaceIntegrityError("提交边界的临时导出校验失败")
+                    self._require_entry_matches_fd(
+                        exports_fd,
+                        temporary_name,
+                        temporary_fd,
+                        "temporary export",
+                    )
+                    self._require_same_managed_root_fd("exports", exports_fd)
+                    self._rename_finalized_tree_no_replace(
+                        temporary_fd,
                         temporary,
                         destination,
                         source_parent_fd=exports_fd,
                         destination_parent_fd=exports_fd,
                         source_name=temporary_name,
                         destination_name=snapshot_id,
+                        require_read_only=True,
                     )
-                    try:
-                        self._assert_managed_roots()
-                        self._require_entry_matches_fd(
-                            exports_fd,
-                            snapshot_id,
-                            temporary_fd,
-                            "published export",
-                        )
-                        self._require_same_managed_root_fd("exports", exports_fd)
-                        self._require_same_managed_root_fd("snapshots", snapshots_fd)
-                        self._require_entry_matches_fd(
-                            snapshots_fd, snapshot_id, source_fd, "snapshot"
-                        )
-                    except WorkspaceIntegrityError:
-                        try:
-                            _rename_no_replace_at(
-                                exports_fd,
-                                snapshot_id,
-                                exports_fd,
-                                temporary_name,
-                                destination=temporary,
-                            )
-                        except OSError as rollback_error:
-                            raise WorkspaceIntegrityError(
-                                "导出后受控目录发生变化且无法回滚"
-                            ) from rollback_error
-                        raise
                     published = True
                 finally:
+                    if (
+                        temporary_fd is not None
+                        and not published
+                        and finalization_started
+                    ):
+                        self._best_effort_make_tree_owner_writable_fd(temporary_fd)
                     if temporary_fd is not None:
-                        os.close(temporary_fd)
+                        _close_descriptor_quietly(temporary_fd)
                     if source_fd is not None:
-                        os.close(source_fd)
+                        _close_descriptor_quietly(source_fd)
                     if temporary_created and not published:
                         self._best_effort_remove_entry_at(
                             exports_fd,
@@ -835,37 +864,18 @@ class DesktopWorkspace:
                         raise WorkspaceIntegrityError(
                             "回收站目标已存在，不覆盖既有快照"
                         )
-                    _rename_no_replace(
+                    self._rename_finalized_tree_no_replace(
+                        source_fd,
                         source,
                         destination,
                         source_parent_fd=snapshots_fd,
                         destination_parent_fd=trash_fd,
                         source_name=snapshot_id,
                         destination_name=snapshot_id,
+                        require_read_only=False,
                     )
-                    try:
-                        self._assert_managed_roots()
-                        self._require_entry_matches_fd(
-                            trash_fd, snapshot_id, source_fd, "trashed snapshot"
-                        )
-                        self._require_same_managed_root_fd("trash", trash_fd)
-                        self._require_same_managed_root_fd("snapshots", snapshots_fd)
-                    except WorkspaceIntegrityError:
-                        try:
-                            _rename_no_replace_at(
-                                trash_fd,
-                                snapshot_id,
-                                snapshots_fd,
-                                snapshot_id,
-                                destination=source,
-                            )
-                        except OSError as rollback_error:
-                            raise WorkspaceIntegrityError(
-                                "移动后受控目录发生变化且无法回滚"
-                            ) from rollback_error
-                        raise
                 finally:
-                    os.close(source_fd)
+                    _close_descriptor_quietly(source_fd)
         except OSError as error:
             raise WorkspaceIntegrityError("无法移动快照到回收站") from error
         return destination
@@ -920,7 +930,7 @@ class DesktopWorkspace:
         try:
             yield descriptor
         finally:
-            os.close(descriptor)
+            _close_descriptor_quietly(descriptor)
 
     def _open_managed_root_fd(self, name: str) -> int:
         if self._root_fd is None:
@@ -1089,12 +1099,14 @@ class DesktopWorkspace:
         if not isinstance(manifest, dict):
             raise WorkspaceIntegrityError("manifest 必须是 JSON 对象")
         files = self._validate_file_entries(manifest.get("files"))
-        actual_files, actual_directories = self._inventory_tree_fd(root_fd)
+        actual_files, actual_directories, _ = self._inventory_tree_fd(root_fd)
         if _MANIFEST_NAME in actual_files or _MANIFEST_NAME in actual_directories:
             raise WorkspaceIntegrityError("staging 不得预先包含保留 manifest 文件")
         declared = dict(files)
         if set(actual_files) != set(declared):
             raise WorkspaceIntegrityError("manifest 未完整声明 staging 中的证据文件")
+        if actual_directories != self._declared_directory_paths(files):
+            raise WorkspaceIntegrityError("manifest 未完整声明 staging 目录结构")
         for relative, expected_hash in files:
             if self._sha256_relative_file_fd(root_fd, relative) != expected_hash:
                 raise WorkspaceIntegrityError(f"文件哈希不匹配：{relative}")
@@ -1233,6 +1245,7 @@ class DesktopWorkspace:
         expected_snapshot_id: str,
         expected_task_id: str | None = None,
         manifest_bytes: bytes | None = None,
+        expected_tree_state: dict[str, tuple[str, int, int]] | None = None,
     ) -> SnapshotVerification:
         try:
             root_fd = _open_directory_path(root)
@@ -1249,6 +1262,7 @@ class DesktopWorkspace:
                 expected_snapshot_id=expected_snapshot_id,
                 expected_task_id=expected_task_id,
                 manifest_bytes=manifest_bytes,
+                expected_tree_state=expected_tree_state,
             )
         finally:
             os.close(root_fd)
@@ -1261,6 +1275,7 @@ class DesktopWorkspace:
         expected_snapshot_id: str,
         expected_task_id: str | None = None,
         manifest_bytes: bytes | None = None,
+        expected_tree_state: dict[str, tuple[str, int, int]] | None = None,
     ) -> SnapshotVerification:
         errors: list[str] = []
         try:
@@ -1269,10 +1284,16 @@ class DesktopWorkspace:
                 expected_snapshot_id=expected_snapshot_id,
                 expected_task_id=expected_task_id,
             )
-            actual_files, _ = self._inventory_tree_fd(root_fd)
+            actual_files, actual_directories, tree_state = self._inventory_tree_fd(
+                root_fd
+            )
             declared = {relative for relative, _ in validated.files}
             if set(actual_files) != declared | {_MANIFEST_NAME}:
                 raise WorkspaceIntegrityError("manifest 未完整覆盖快照文件")
+            if actual_directories != self._declared_directory_paths(validated.files):
+                raise WorkspaceIntegrityError("manifest 未完整覆盖快照目录")
+            if expected_tree_state is not None and tree_state != expected_tree_state:
+                raise WorkspaceIntegrityError("证据树在初始校验后发生变化")
             for relative, expected_hash in validated.files:
                 if self._sha256_relative_file_fd(root_fd, relative) != expected_hash:
                     raise WorkspaceIntegrityError(f"文件哈希不匹配：{relative}")
@@ -1297,15 +1318,21 @@ class DesktopWorkspace:
         except OSError as error:
             raise WorkspaceIntegrityError("无法安全打开证据目录") from error
         try:
-            files, directories = self._inventory_tree_fd(root_fd)
+            files, directories, _ = self._inventory_tree_fd(root_fd)
         finally:
             os.close(root_fd)
         return {relative: root / relative for relative in files}, directories
 
-    def _inventory_tree_fd(self, root_fd: int) -> tuple[set[str], set[str]]:
+    def _inventory_tree_fd(
+        self, root_fd: int
+    ) -> tuple[set[str], set[str], dict[str, tuple[str, int, int]]]:
         self._require_same_directory_fd(root_fd, "evidence directory")
-        files: dict[str, Path] = {}
+        root_details = os.fstat(root_fd)
+        files: set[str] = set()
         directories: set[str] = set()
+        identities: dict[str, tuple[str, int, int]] = {
+            ".": ("directory", *_identity(root_details))
+        }
 
         def visit(directory_fd: int, prefix: PurePosixPath) -> None:
             try:
@@ -1335,19 +1362,318 @@ class DesktopWorkspace:
                         directory_fd, entry_name, f"证据目录：{relative}"
                     )
                     try:
+                        child_details = os.fstat(child_fd)
+                        identities[relative] = (
+                            "directory",
+                            *_identity(child_details),
+                        )
                         visit(child_fd, relative_path)
                     finally:
-                        os.close(child_fd)
+                        _close_descriptor_quietly(child_fd)
                     continue
                 if stat.S_ISREG(entry.st_mode):
-                    files[relative] = Path()
+                    file_fd: int | None = None
+                    try:
+                        file_fd = os.open(entry_name, _FILE_FLAGS, dir_fd=directory_fd)
+                        opened = os.fstat(file_fd)
+                        current = os.stat(
+                            entry_name,
+                            dir_fd=directory_fd,
+                            follow_symlinks=False,
+                        )
+                        if (
+                            not stat.S_ISREG(opened.st_mode)
+                            or not stat.S_ISREG(current.st_mode)
+                            or _identity(opened) != _identity(current)
+                        ):
+                            raise WorkspaceIntegrityError(
+                                f"证据不是稳定普通文件：{relative}"
+                            )
+                        if opened.st_nlink != 1 or current.st_nlink != 1:
+                            raise WorkspaceIntegrityError(
+                                f"证据文件不得具有硬链接：{relative}"
+                            )
+                        files.add(relative)
+                        identities[relative] = ("file", *_identity(opened))
+                    except WorkspaceIntegrityError:
+                        raise
+                    except OSError as error:
+                        raise WorkspaceIntegrityError(
+                            f"无法安全读取证据文件：{relative}"
+                        ) from error
+                    finally:
+                        _close_descriptor_quietly(file_fd)
                     continue
                 raise WorkspaceIntegrityError(
                     f"证据目录只允许普通文件和普通目录：{relative}"
                 )
 
         visit(root_fd, PurePosixPath())
-        return set(files), directories
+        return files, directories, identities
+
+    def _finalize_tree_read_only_fd(self, root_fd: int) -> None:
+        """Seal an ordinary descriptor-rooted tree against normal-process writes."""
+
+        self._require_same_directory_fd(root_fd, "evidence directory")
+
+        def finalize(directory_fd: int, prefix: PurePosixPath) -> None:
+            try:
+                entries = sorted(os.listdir(directory_fd))
+            except OSError as error:
+                raise WorkspaceIntegrityError("无法读取待封存证据目录") from error
+            for entry_name in entries:
+                relative_path = prefix / entry_name
+                relative = relative_path.as_posix()
+                try:
+                    named = os.stat(
+                        entry_name,
+                        dir_fd=directory_fd,
+                        follow_symlinks=False,
+                    )
+                except OSError as error:
+                    raise WorkspaceIntegrityError(
+                        f"封存时无法读取文件系统条目：{relative}"
+                    ) from error
+                if stat.S_ISLNK(named.st_mode):
+                    raise WorkspaceIntegrityError(f"封存树不得包含符号链接：{relative}")
+                if stat.S_ISDIR(named.st_mode):
+                    child_fd = self._open_directory_at(
+                        directory_fd, entry_name, f"封存证据目录：{relative}"
+                    )
+                    try:
+                        finalize(child_fd, relative_path)
+                        self._require_entry_matches_fd(
+                            directory_fd,
+                            entry_name,
+                            child_fd,
+                            f"封存证据目录：{relative}",
+                        )
+                    finally:
+                        _close_descriptor_quietly(child_fd)
+                    continue
+                if not stat.S_ISREG(named.st_mode):
+                    raise WorkspaceIntegrityError(
+                        f"封存树只允许普通文件和普通目录：{relative}"
+                    )
+
+                file_fd: int | None = None
+                try:
+                    file_fd = os.open(entry_name, _FILE_FLAGS, dir_fd=directory_fd)
+                    opened = os.fstat(file_fd)
+                    current = os.stat(
+                        entry_name,
+                        dir_fd=directory_fd,
+                        follow_symlinks=False,
+                    )
+                    if (
+                        not stat.S_ISREG(opened.st_mode)
+                        or not stat.S_ISREG(current.st_mode)
+                        or _identity(opened) != _identity(current)
+                    ):
+                        raise WorkspaceIntegrityError(
+                            f"封存证据不是稳定普通文件：{relative}"
+                        )
+                    if opened.st_nlink != 1 or current.st_nlink != 1:
+                        raise WorkspaceIntegrityError(
+                            f"封存证据文件不得具有硬链接：{relative}"
+                        )
+                    self._make_descriptor_read_only(
+                        file_fd, is_directory=False, label=relative
+                    )
+                    after = os.fstat(file_fd)
+                    current = os.stat(
+                        entry_name,
+                        dir_fd=directory_fd,
+                        follow_symlinks=False,
+                    )
+                    if (
+                        not stat.S_ISREG(current.st_mode)
+                        or _identity(after) != _identity(current)
+                        or stat.S_IMODE(current.st_mode) & 0o222
+                    ):
+                        raise WorkspaceIntegrityError(
+                            f"封存证据文件发生变化：{relative}"
+                        )
+                except WorkspaceIntegrityError:
+                    raise
+                except OSError as error:
+                    raise WorkspaceIntegrityError(
+                        f"无法只读封存证据文件：{relative}"
+                    ) from error
+                finally:
+                    _close_descriptor_quietly(file_fd)
+
+            try:
+                if sorted(os.listdir(directory_fd)) != entries:
+                    raise WorkspaceIntegrityError("证据树在封存期间发生变化")
+            except OSError as error:
+                raise WorkspaceIntegrityError("无法复核待封存证据目录") from error
+            self._make_descriptor_read_only(
+                directory_fd,
+                is_directory=True,
+                label=prefix.as_posix() or ".",
+            )
+
+        finalize(root_fd, PurePosixPath())
+
+    @staticmethod
+    def _make_descriptor_read_only(
+        descriptor: int, *, is_directory: bool, label: str
+    ) -> None:
+        try:
+            before = os.fstat(descriptor)
+            expected_type = stat.S_ISDIR if is_directory else stat.S_ISREG
+            if not expected_type(before.st_mode):
+                raise WorkspaceIntegrityError(f"封存对象类型无效：{label}")
+            required = stat.S_IRUSR | (stat.S_IXUSR if is_directory else 0)
+            mode = (stat.S_IMODE(before.st_mode) | required) & ~0o222
+            os.fchmod(descriptor, mode)
+            after = os.fstat(descriptor)
+        except WorkspaceIntegrityError:
+            raise
+        except OSError as error:
+            raise WorkspaceIntegrityError(f"无法只读封存对象：{label}") from error
+        if (
+            _identity(before) != _identity(after)
+            or not expected_type(after.st_mode)
+            or stat.S_IMODE(after.st_mode) & 0o222
+        ):
+            raise WorkspaceIntegrityError(f"只读封存对象失败：{label}")
+
+    @classmethod
+    def _rename_finalized_tree_no_replace(
+        cls,
+        source_root_fd: int,
+        source: Path,
+        destination: Path,
+        *,
+        source_parent_fd: int,
+        destination_parent_fd: int,
+        source_name: str,
+        destination_name: str,
+        require_read_only: bool,
+    ) -> None:
+        """Rename a sealed tree while preserving the macOS mutation barrier."""
+
+        try:
+            details = os.fstat(source_root_fd)
+        except OSError as error:
+            raise WorkspaceIntegrityError("待提交目录描述符不可用") from error
+        if not stat.S_ISDIR(details.st_mode):
+            raise WorkspaceIntegrityError("待提交对象必须是普通目录")
+        mode = stat.S_IMODE(details.st_mode)
+        if require_read_only and mode & 0o222:
+            raise WorkspaceIntegrityError("待提交目录尚未只读封存")
+
+        macos_rename_barrier = sys.platform == "darwin" and not mode & 0o222
+        if macos_rename_barrier:
+            rename_mode = (mode & ~0o222 & ~stat.S_IXUSR) | stat.S_IRUSR | stat.S_IWUSR
+            try:
+                os.fchmod(source_root_fd, rename_mode)
+                barrier_details = os.fstat(source_root_fd)
+            except OSError as error:
+                raise WorkspaceIntegrityError("无法建立 macOS 提交写入屏障") from error
+            barrier_mode = stat.S_IMODE(barrier_details.st_mode)
+            if (
+                _identity(details) != _identity(barrier_details)
+                or not barrier_mode & stat.S_IWUSR
+                or barrier_mode & stat.S_IXUSR
+                or barrier_mode & (stat.S_IWGRP | stat.S_IWOTH)
+            ):
+                raise WorkspaceIntegrityError("macOS 提交写入屏障无效")
+
+        try:
+            _rename_no_replace(
+                source,
+                destination,
+                source_parent_fd=source_parent_fd,
+                destination_parent_fd=destination_parent_fd,
+                source_name=source_name,
+                destination_name=destination_name,
+            )
+        except OSError:
+            if macos_rename_barrier:
+                try:
+                    cls._make_descriptor_read_only(
+                        source_root_fd,
+                        is_directory=True,
+                        label=source_name,
+                    )
+                except WorkspaceIntegrityError:
+                    pass
+            raise
+
+        if macos_rename_barrier:
+            try:
+                cls._make_descriptor_read_only(
+                    source_root_fd,
+                    is_directory=True,
+                    label=destination_name,
+                )
+            except WorkspaceIntegrityError:
+                # The rename is the commit point; never roll it back or hide its ID.
+                pass
+
+    @staticmethod
+    def _best_effort_make_tree_owner_writable_fd(root_fd: int) -> None:
+        """Restore retry/cleanup access without following unexpected entries."""
+
+        def restore(directory_fd: int) -> None:
+            try:
+                details = os.fstat(directory_fd)
+                if not stat.S_ISDIR(details.st_mode):
+                    return
+                os.fchmod(
+                    directory_fd,
+                    stat.S_IMODE(details.st_mode)
+                    | stat.S_IRUSR
+                    | stat.S_IWUSR
+                    | stat.S_IXUSR,
+                )
+                entries = os.listdir(directory_fd)
+            except OSError:
+                return
+            for entry_name in entries:
+                try:
+                    named = os.stat(
+                        entry_name,
+                        dir_fd=directory_fd,
+                        follow_symlinks=False,
+                    )
+                except OSError:
+                    continue
+                if stat.S_ISDIR(named.st_mode):
+                    child_fd: int | None = None
+                    try:
+                        child_fd = os.open(
+                            entry_name, _DIRECTORY_FLAGS, dir_fd=directory_fd
+                        )
+                        opened = os.fstat(child_fd)
+                        if _identity(opened) == _identity(named):
+                            restore(child_fd)
+                    except OSError:
+                        pass
+                    finally:
+                        _close_descriptor_quietly(child_fd)
+                    continue
+                if not stat.S_ISREG(named.st_mode):
+                    continue
+                file_fd: int | None = None
+                try:
+                    file_fd = os.open(entry_name, _FILE_FLAGS, dir_fd=directory_fd)
+                    opened = os.fstat(file_fd)
+                    if _identity(opened) != _identity(named):
+                        continue
+                    os.fchmod(
+                        file_fd,
+                        stat.S_IMODE(opened.st_mode) | stat.S_IRUSR | stat.S_IWUSR,
+                    )
+                except OSError:
+                    pass
+                finally:
+                    _close_descriptor_quietly(file_fd)
+
+        restore(root_fd)
 
     @staticmethod
     def _safe_relative_path(value: Any) -> str:
@@ -1516,6 +1842,17 @@ class DesktopWorkspace:
         return files
 
     @staticmethod
+    def _declared_directory_paths(
+        files: tuple[tuple[str, str], ...] | list[tuple[str, str]],
+    ) -> set[str]:
+        directories: set[str] = set()
+        for relative, _ in files:
+            parts = PurePosixPath(relative).parts[:-1]
+            for length in range(1, len(parts) + 1):
+                directories.add(PurePosixPath(*parts[:length]).as_posix())
+        return directories
+
+    @staticmethod
     def _contains_control(value: str) -> bool:
         return any(ord(character) < 32 or ord(character) == 127 for character in value)
 
@@ -1531,10 +1868,10 @@ class DesktopWorkspace:
                 cls._ensure_finite_json_values(item)
 
     @staticmethod
-    def _manifest_hash(manifest: dict[str, object]) -> str:
+    def _canonical_json_bytes(value: Any) -> bytes:
         try:
-            encoded = json.dumps(
-                manifest,
+            return json.dumps(
+                value,
                 ensure_ascii=True,
                 sort_keys=True,
                 separators=(",", ":"),
@@ -1542,7 +1879,10 @@ class DesktopWorkspace:
             ).encode("utf-8")
         except (TypeError, ValueError) as error:
             raise WorkspaceIntegrityError("snapshot manifest 不是安全 JSON") from error
-        return hashlib.sha256(encoded).hexdigest()
+
+    @classmethod
+    def _manifest_hash(cls, manifest: dict[str, object]) -> str:
+        return hashlib.sha256(cls._canonical_json_bytes(manifest)).hexdigest()
 
     @contextmanager
     def _open_regular_relative(self, root: Path, relative: str) -> Iterator[BinaryIO]:
@@ -1590,6 +1930,8 @@ class DesktopWorkspace:
                 or _identity(opened) != _identity(named)
             ):
                 raise WorkspaceIntegrityError(f"证据不是普通文件：{relative}")
+            if opened.st_nlink != 1 or named.st_nlink != 1:
+                raise WorkspaceIntegrityError(f"证据文件不得具有硬链接：{relative}")
             with os.fdopen(file_descriptor, "rb") as handle:
                 file_descriptor = None
                 yield handle
@@ -1662,6 +2004,8 @@ class DesktopWorkspace:
         if not isinstance(manifest, dict):
             raise WorkspaceIntegrityError("snapshot manifest 必须是对象")
         self._ensure_finite_json_values(manifest)
+        if manifest_bytes != self._canonical_json_bytes(manifest):
+            raise WorkspaceIntegrityError("snapshot manifest 字节不是规范 JSON")
         return manifest, manifest_bytes
 
     def _sha256_relative_file(self, root: Path, relative: str) -> str:
@@ -1784,6 +2128,7 @@ class DesktopWorkspace:
         identity_before = (
             before.st_dev,
             before.st_ino,
+            before.st_nlink,
             before.st_size,
             before.st_mtime_ns,
             before.st_ctime_ns,
@@ -1791,6 +2136,7 @@ class DesktopWorkspace:
         identity_after = (
             after.st_dev,
             after.st_ino,
+            after.st_nlink,
             after.st_size,
             after.st_mtime_ns,
             after.st_ctime_ns,
@@ -1810,6 +2156,8 @@ class DesktopWorkspace:
             details = os.fstat(file_descriptor)
             if not stat.S_ISREG(details.st_mode):
                 raise WorkspaceIntegrityError("目标文件必须是普通文件")
+            if details.st_nlink != 1:
+                raise WorkspaceIntegrityError("目标文件不得具有硬链接")
             file_identity = _identity(details)
             with os.fdopen(file_descriptor, "wb") as handle:
                 file_descriptor = None
@@ -1817,7 +2165,11 @@ class DesktopWorkspace:
                 handle.flush()
                 os.fsync(handle.fileno())
             named = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-            if not stat.S_ISREG(named.st_mode) or _identity(named) != file_identity:
+            if (
+                not stat.S_ISREG(named.st_mode)
+                or _identity(named) != file_identity
+                or named.st_nlink != 1
+            ):
                 raise WorkspaceIntegrityError("目标文件在写入期间发生变化")
             completed = True
             return file_identity
@@ -1845,19 +2197,7 @@ class DesktopWorkspace:
     ) -> tuple[int, int]:
         if parent_fd is None or name is None or path.name != name or "/" in name:
             raise WorkspaceIntegrityError("桌面 manifest 目录描述符不可用")
-        try:
-            content = (
-                json.dumps(
-                    data,
-                    ensure_ascii=False,
-                    indent=2,
-                    sort_keys=True,
-                    allow_nan=False,
-                )
-                + "\n"
-            ).encode("utf-8")
-        except (TypeError, ValueError) as error:
-            raise WorkspaceIntegrityError("桌面 manifest 不是安全 JSON") from error
+        content = DesktopWorkspace._canonical_json_bytes(data)
         try:
             if _path_exists_no_follow(path):
                 raise WorkspaceIntegrityError("保留 manifest 文件已存在")
@@ -1919,6 +2259,13 @@ class DesktopWorkspace:
             opened = os.fstat(child_fd)
             if _identity(opened) != entry_identity:
                 return
+            os.fchmod(
+                child_fd,
+                stat.S_IMODE(opened.st_mode)
+                | stat.S_IRUSR
+                | stat.S_IWUSR
+                | stat.S_IXUSR,
+            )
             for child_name in os.listdir(child_fd):
                 cls._best_effort_remove_entry_at(child_fd, child_name)
         except OSError:
