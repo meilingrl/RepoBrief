@@ -68,6 +68,13 @@ _DIRECTORY_FLAGS = (
     | getattr(os, "O_CLOEXEC", 0)
 )
 _FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+_WRITE_FILE_FLAGS = (
+    os.O_WRONLY
+    | os.O_CREAT
+    | os.O_EXCL
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
 
 
 class WorkspaceIntegrityError(ValueError):
@@ -106,6 +113,16 @@ def _path_exists_no_follow(path: Path) -> bool:
     except FileNotFoundError:
         return False
     return True
+
+
+def _require_export_descriptor_operations() -> None:
+    if not (
+        getattr(os, "O_NOFOLLOW", 0)
+        and os.open in os.supports_dir_fd
+        and os.mkdir in os.supports_dir_fd
+        and os.unlink in os.supports_dir_fd
+    ):
+        raise WorkspaceIntegrityError("导出需要描述符相对的 no-follow 文件系统操作")
 
 
 def _rename_no_replace(source: Path, destination: Path) -> None:
@@ -279,6 +296,7 @@ class DesktopWorkspace:
         """Copy exactly one verified manifest inventory into a controlled export."""
 
         snapshot_id = self._validate_id(snapshot_id, "snapshot ID")
+        _require_export_descriptor_operations()
         self._assert_managed_roots()
         verification = self.verify_snapshot(snapshot_id)
         if not verification.verified:
@@ -291,8 +309,12 @@ class DesktopWorkspace:
         if _path_exists_no_follow(destination):
             raise WorkspaceIntegrityError("导出目录已存在，不覆盖既有导出")
         temporary = self.exports_root / f".{snapshot_id}.tmp-{uuid4().hex}"
+        exports_fd: int | None = None
+        temporary_fd: int | None = None
         try:
-            temporary.mkdir()
+            exports_fd = os.open(self.exports_root, _DIRECTORY_FLAGS)
+            os.mkdir(temporary.name, 0o700, dir_fd=exports_fd)
+            temporary_fd = os.open(temporary.name, _DIRECTORY_FLAGS, dir_fd=exports_fd)
             manifest, manifest_bytes = self._read_manifest(source)
             validated = self._validate_desktop_manifest(
                 manifest, expected_snapshot_id=snapshot_id
@@ -306,16 +328,24 @@ class DesktopWorkspace:
             if not source_verification.verified:
                 raise WorkspaceIntegrityError("导出前快照校验失败")
 
-            self._write_new_file(temporary / _MANIFEST_NAME, manifest_bytes)
+            self._write_new_file_at(temporary_fd, _MANIFEST_NAME, manifest_bytes)
             for relative, expected_hash in validated.files:
                 destination_file = temporary / relative
-                destination_file.parent.mkdir(parents=True, exist_ok=True)
-                self._copy_verified_file(
-                    source,
-                    relative,
-                    destination_file,
-                    expected_hash=expected_hash,
+                parts = PurePosixPath(relative).parts
+                destination_parent_fd = self._open_or_create_directory_at(
+                    temporary_fd, parts[:-1], "temporary export"
                 )
+                try:
+                    self._copy_verified_file(
+                        source,
+                        relative,
+                        destination_file,
+                        expected_hash=expected_hash,
+                        destination_parent_fd=destination_parent_fd,
+                        destination_name=parts[-1],
+                    )
+                finally:
+                    os.close(destination_parent_fd)
 
             final_source_verification = self._verify_directory(
                 source,
@@ -348,6 +378,11 @@ class DesktopWorkspace:
         except (OSError, UnicodeError, json.JSONDecodeError) as error:
             self._best_effort_remove_tree(temporary)
             raise WorkspaceIntegrityError("无法创建快照导出") from error
+        finally:
+            if temporary_fd is not None:
+                os.close(temporary_fd)
+            if exports_fd is not None:
+                os.close(exports_fd)
         return destination
 
     def move_snapshot_to_trash(self, snapshot_id: str) -> Path:
@@ -878,12 +913,22 @@ class DesktopWorkspace:
         destination: Path,
         *,
         expected_hash: str,
+        destination_parent_fd: int,
+        destination_name: str,
     ) -> None:
         digest = hashlib.sha256()
+        target_fd: int | None = None
         try:
             with self._open_regular_relative(source_root, relative) as source:
                 before = os.fstat(source.fileno())
-                with destination.open("xb") as target:
+                target_fd = os.open(
+                    destination_name,
+                    _WRITE_FILE_FLAGS,
+                    0o600,
+                    dir_fd=destination_parent_fd,
+                )
+                with os.fdopen(target_fd, "wb") as target:
+                    target_fd = None
                     for block in iter(lambda: source.read(65536), b""):
                         target.write(block)
                         digest.update(block)
@@ -892,8 +937,29 @@ class DesktopWorkspace:
             if digest.hexdigest() != expected_hash:
                 raise WorkspaceIntegrityError(f"导出文件哈希不匹配：{relative}")
         except Exception:
-            self._best_effort_unlink(destination)
+            if target_fd is not None:
+                os.close(target_fd)
+            self._best_effort_unlink_at(destination_parent_fd, destination_name)
             raise
+
+    @staticmethod
+    def _open_or_create_directory_at(
+        parent_fd: int, parts: tuple[str, ...], label: str
+    ) -> int:
+        current_fd = os.dup(parent_fd)
+        try:
+            for part in parts:
+                try:
+                    os.mkdir(part, 0o700, dir_fd=current_fd)
+                except FileExistsError:
+                    pass
+                next_fd = os.open(part, _DIRECTORY_FLAGS, dir_fd=current_fd)
+                os.close(current_fd)
+                current_fd = next_fd
+            return current_fd
+        except OSError as error:
+            os.close(current_fd)
+            raise WorkspaceIntegrityError(f"{label} 目录不可安全创建") from error
 
     @staticmethod
     def _require_unchanged_file(
@@ -915,9 +981,27 @@ class DesktopWorkspace:
             raise WorkspaceIntegrityError(f"证据文件在读取期间发生变化：{label}")
 
     @staticmethod
-    def _write_new_file(path: Path, content: bytes) -> None:
-        with path.open("xb") as handle:
-            handle.write(content)
+    def _write_new_file_at(parent_fd: int, name: str, content: bytes) -> None:
+        file_descriptor: int | None = None
+        try:
+            file_descriptor = os.open(name, _WRITE_FILE_FLAGS, 0o600, dir_fd=parent_fd)
+            with os.fdopen(file_descriptor, "wb") as handle:
+                file_descriptor = None
+                handle.write(content)
+        except FileExistsError as error:
+            raise WorkspaceIntegrityError("目标文件已存在，不覆盖既有文件") from error
+        except OSError as error:
+            raise WorkspaceIntegrityError("无法安全创建目标文件") from error
+        finally:
+            if file_descriptor is not None:
+                os.close(file_descriptor)
+
+    @staticmethod
+    def _best_effort_unlink_at(parent_fd: int, name: str) -> None:
+        try:
+            os.unlink(name, dir_fd=parent_fd)
+        except OSError:
+            pass
 
     @staticmethod
     def _atomic_write_json(path: Path, data: dict[str, object]) -> None:

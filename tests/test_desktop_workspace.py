@@ -494,3 +494,39 @@ def test_move_snapshot_to_trash_is_recoverable_and_never_overwrites(
 
     assert second_root.exists()
     assert sentinel.read_text(encoding="utf-8") == "keep"
+
+
+def test_export_nested_destination_symlink_swap_cannot_create_outside_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    staging = workspace.task_staging("task-1")
+    nested = staging / "evidence" / "metrics.json"
+    nested.parent.mkdir()
+    (staging / "report.md").write_text("facts", encoding="utf-8")
+    nested.write_text('{"score": 1}', encoding="utf-8")
+    manifest = manifest_for(staging)
+    manifest["files"] = [
+        {"path": "report.md", "sha256": sha256(staging / "report.md")},
+        {"path": "evidence/metrics.json", "sha256": sha256(nested)},
+    ]
+    snapshot = workspace.publish_snapshot("task-1", staging, manifest)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    original_copy = workspace._copy_verified_file
+
+    def swap_nested_destination(*args: Any, **kwargs: Any) -> None:
+        destination = args[2]
+        assert isinstance(destination, Path)
+        if destination.name == "metrics.json":
+            destination.parent.rmdir()
+            destination.parent.symlink_to(outside, target_is_directory=True)
+        original_copy(*args, **kwargs)
+
+    monkeypatch.setattr(workspace, "_copy_verified_file", swap_nested_destination)
+
+    with pytest.raises(WorkspaceIntegrityError, match="导出|校验|文件"):
+        workspace.export_snapshot(snapshot.id)
+
+    assert not (outside / "metrics.json").exists()
+    assert list(outside.iterdir()) == []
