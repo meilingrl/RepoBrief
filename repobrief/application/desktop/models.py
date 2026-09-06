@@ -6,7 +6,7 @@ import calendar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Literal
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from repobrief.application.models import ReportRequest
 from repobrief.domain.errors import InputError
@@ -21,6 +21,19 @@ TaskState = Literal[
     "interrupted",
 ]
 BudgetChoice = Literal["recommended", "reduced", "advanced"]
+TaskPhase = Literal[
+    "validating",
+    "running",
+    "collecting",
+    "collected",
+    "analyzing",
+    "publishing",
+    "completed",
+    "partial",
+    "failed",
+    "cancelled",
+    "interrupted",
+]
 
 TERMINAL_STATES = frozenset(
     {"completed", "partial", "failed", "cancelled", "interrupted"}
@@ -50,6 +63,18 @@ def _utc(value: datetime, label: str) -> datetime:
 
 def _generated_id() -> str:
     return str(uuid4())
+
+
+def _uuid4(value: str, label: str) -> str:
+    if not isinstance(value, str):
+        raise InputError(f"{label}必须是 canonical UUID4 字符串")
+    try:
+        parsed = UUID(value)
+    except (ValueError, AttributeError):
+        raise InputError(f"{label}必须是 canonical UUID4 字符串") from None
+    if parsed.version != 4 or str(parsed) != value:
+        raise InputError(f"{label}必须是 canonical UUID4 字符串")
+    return value
 
 
 def add_calendar_months(value: datetime, months: int) -> datetime:
@@ -139,6 +164,7 @@ class TaskRecord:
     error: str | None = None
 
     def __post_init__(self) -> None:
+        _uuid4(self.id, "任务 ID")
         if self.state not in ALLOWED_TRANSITIONS:
             raise InputError("任务状态无效")
         created_at = _utc(self.created_at, "创建时间")
@@ -150,14 +176,26 @@ class TaskRecord:
 @dataclass(frozen=True)
 class TaskEvent:
     task_id: str
-    state: TaskState
+    phase: TaskPhase
     occurred_at: datetime
     id: str = field(default_factory=_generated_id)
     message: str | None = None
 
     def __post_init__(self) -> None:
-        if self.state not in ALLOWED_TRANSITIONS:
-            raise InputError("任务状态无效")
+        if self.phase not in {
+            "validating",
+            "running",
+            "collecting",
+            "collected",
+            "analyzing",
+            "publishing",
+            "completed",
+            "partial",
+            "failed",
+            "cancelled",
+            "interrupted",
+        }:
+            raise InputError("任务阶段无效")
         object.__setattr__(self, "occurred_at", _utc(self.occurred_at, "事件时间"))
 
 
@@ -169,6 +207,7 @@ class SnapshotRecord:
     id: str = field(default_factory=_generated_id)
 
     def __post_init__(self) -> None:
+        _uuid4(self.id, "快照 ID")
         object.__setattr__(self, "created_at", _utc(self.created_at, "快照创建时间"))
 
 
