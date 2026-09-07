@@ -180,6 +180,7 @@ class TaskEvent:
     occurred_at: datetime
     id: str = field(default_factory=_generated_id)
     message: str | None = None
+    cursor: int | None = None
 
     def __post_init__(self) -> None:
         if self.phase not in {
@@ -196,6 +197,12 @@ class TaskEvent:
             "interrupted",
         }:
             raise InputError("任务阶段无效")
+        if self.cursor is not None and (
+            isinstance(self.cursor, bool)
+            or not isinstance(self.cursor, int)
+            or self.cursor <= 0
+        ):
+            raise InputError("事件游标必须是正整数")
         object.__setattr__(self, "occurred_at", _utc(self.occurred_at, "事件时间"))
 
 

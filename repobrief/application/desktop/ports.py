@@ -60,7 +60,18 @@ class TaskStore(Protocol):
 
     def append_event(self, event: TaskEvent) -> None: ...
 
-    def list_events(self, task_id: str) -> list[TaskEvent]: ...
+    def list_events(
+        self,
+        task_id: str,
+        after_sequence: int | None = None,
+    ) -> list[TaskEvent]: ...
+
+    def complete_with_snapshot(
+        self,
+        task_id: str,
+        state: Literal["completed", "partial"],
+        snapshot: SnapshotRecord,
+    ) -> TaskRecord: ...
 
     def upsert_snapshot(self, snapshot: SnapshotRecord) -> SnapshotRecord: ...
 

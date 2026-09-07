@@ -106,6 +106,7 @@ def test_task_event_uses_fact_phase_and_rejects_unknown_phase():
 
     assert event.phase == "collecting"
     assert event.task_id == "task-1"
+    assert event.cursor is None
     with pytest.raises(InputError, match="阶段"):
         TaskEvent(task_id="task-1", phase="unknown", occurred_at=NOW)
 

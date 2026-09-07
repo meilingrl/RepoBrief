@@ -11,7 +11,10 @@ from uuid import uuid4
 
 import pytest
 
-from repobrief.adapters.desktop.sqlite_store import SqliteTaskStore
+from repobrief.adapters.desktop.sqlite_store import (
+    SqliteTaskStore,
+    SqliteTaskStoreError,
+)
 from repobrief.application.desktop.models import (
     SnapshotRecord,
     TaskEvent,
@@ -113,7 +116,7 @@ def test_reads_wait_for_an_active_write_transaction_on_the_shared_connection(tmp
             store.release_write.set()
 
         write.result()
-        assert read.result() == [pending_event]
+        assert [item.id for item in read.result()] == [pending_event.id]
 
 
 def test_reopen_marks_non_terminal_task_interrupted_and_keeps_events(tmp_path):
@@ -151,7 +154,7 @@ def test_schema_migration_records_version_one_and_survives_reopen(tmp_path):
     assert SqliteTaskStore(database).list_tasks() == []
 
 
-def test_events_are_capped_at_two_hundred_and_listed_chronologically(tmp_path):
+def test_events_are_capped_at_two_hundred_in_durable_cursor_order(tmp_path):
     store = SqliteTaskStore(tmp_path / "index.sqlite3")
     record = task()
     store.create_task(record)
@@ -171,9 +174,7 @@ def test_events_are_capped_at_two_hundred_and_listed_chronologically(tmp_path):
     assert [item.message for item in events] == [
         f"event {sequence}" for sequence in range(5, 205)
     ]
-    assert [item.occurred_at for item in events] == sorted(
-        item.occurred_at for item in events
-    )
+    assert [item.cursor for item in events] == sorted(item.cursor for item in events)
 
     store.append_event(
         event(
@@ -184,8 +185,178 @@ def test_events_are_capped_at_two_hundred_and_listed_chronologically(tmp_path):
     )
 
     assert [item.message for item in store.list_events(record.id)] == [
-        f"event {sequence}" for sequence in range(5, 205)
+        *(f"event {sequence}" for sequence in range(6, 205)),
+        "old event",
     ]
+
+
+def test_events_rehydrate_durable_cursors_and_replay_strictly_after_cursor(tmp_path):
+    database = tmp_path / "index.sqlite3"
+    store = SqliteTaskStore(database)
+    record = task()
+    store.create_task(record)
+    events = [
+        event(
+            record.id,
+            occurred_at=NOW + timedelta(seconds=2),
+            message="first persisted",
+        ),
+        event(
+            record.id,
+            occurred_at=NOW,
+            message="second persisted",
+        ),
+        event(
+            record.id,
+            occurred_at=NOW + timedelta(seconds=1),
+            message="third persisted",
+        ),
+    ]
+    for item in events:
+        store.append_event(item)
+
+    persisted = store.list_events(record.id, after_sequence=None)
+
+    assert [item.message for item in persisted] == [
+        "first persisted",
+        "second persisted",
+        "third persisted",
+    ]
+    assert [item.cursor for item in persisted] == sorted(
+        item.cursor for item in persisted
+    )
+    assert all(item.cursor is not None for item in persisted)
+
+    replay = store.list_events(record.id, after_sequence=persisted[1].cursor)
+    reopened = SqliteTaskStore(database)
+
+    assert [item.id for item in replay] == [events[2].id]
+    assert (
+        reopened.list_events(record.id, after_sequence=persisted[0].cursor)
+        == persisted[1:]
+    )
+
+
+def test_complete_with_snapshot_atomically_creates_index_and_terminal_task(tmp_path):
+    store = SqliteTaskStore(tmp_path / "index.sqlite3")
+    record = task()
+    snapshot = SnapshotRecord(
+        id=str(uuid4()),
+        task_id=record.id,
+        verified=True,
+        created_at=NOW + timedelta(minutes=1),
+    )
+    store.create_task(record)
+
+    completed = store.complete_with_snapshot(record.id, "completed", snapshot)
+
+    assert completed == replace(
+        record,
+        state="completed",
+        updated_at=snapshot.created_at,
+        snapshot_id=snapshot.id,
+    )
+    assert store.get_task(record.id) == completed
+    assert store.list_snapshots(record.id) == [snapshot]
+
+
+def test_complete_with_snapshot_updates_existing_same_task_index(tmp_path):
+    store = SqliteTaskStore(tmp_path / "index.sqlite3")
+    record = task()
+    snapshot = SnapshotRecord(
+        id=str(uuid4()), task_id=record.id, verified=True, created_at=NOW
+    )
+    updated_snapshot = replace(snapshot, verified=False)
+    store.create_task(record)
+    store.upsert_snapshot(snapshot)
+
+    completed = store.complete_with_snapshot(record.id, "partial", updated_snapshot)
+
+    assert completed.state == "partial"
+    assert completed.snapshot_id == snapshot.id
+    assert store.list_snapshots(record.id) == [updated_snapshot]
+
+
+def test_complete_with_snapshot_rejects_non_completion_terminal_target(tmp_path):
+    store = SqliteTaskStore(tmp_path / "index.sqlite3")
+    record = task()
+    snapshot = SnapshotRecord(
+        id=str(uuid4()), task_id=record.id, verified=True, created_at=NOW
+    )
+    store.create_task(record)
+
+    with pytest.raises(TaskTransitionError):
+        store.complete_with_snapshot(record.id, "failed", snapshot)
+
+    assert store.get_task(record.id) == record
+    assert store.list_snapshots(record.id) == []
+
+
+@pytest.mark.parametrize(
+    "state",
+    ["validating", "completed", "partial", "failed", "cancelled", "interrupted"],
+)
+def test_complete_with_snapshot_rejects_non_running_states_without_partial_writes(
+    tmp_path, state
+):
+    store = SqliteTaskStore(tmp_path / "index.sqlite3")
+    record = task(state=state)
+    snapshot = SnapshotRecord(
+        id=str(uuid4()), task_id=record.id, verified=True, created_at=NOW
+    )
+    store.create_task(record)
+
+    with pytest.raises(TaskTransitionError):
+        store.complete_with_snapshot(record.id, "completed", snapshot)
+
+    assert store.get_task(record.id) == record
+    assert store.list_snapshots(record.id) == []
+
+
+def test_complete_with_snapshot_rejects_mismatched_or_reassigned_snapshots(tmp_path):
+    store = SqliteTaskStore(tmp_path / "index.sqlite3")
+    first = task(state="completed")
+    second = task(state="running")
+    first_snapshot = SnapshotRecord(
+        id=str(uuid4()), task_id=first.id, verified=True, created_at=NOW
+    )
+    mismatched_snapshot = SnapshotRecord(
+        id=str(uuid4()), task_id=first.id, verified=True, created_at=NOW
+    )
+    reassigned_snapshot = SnapshotRecord(
+        id=first_snapshot.id,
+        task_id=second.id,
+        verified=False,
+        created_at=first_snapshot.created_at,
+    )
+    store.create_task(first)
+    store.upsert_snapshot(first_snapshot)
+    store.create_task(second)
+
+    with pytest.raises(SqliteTaskStoreError, match="快照"):
+        store.complete_with_snapshot(second.id, "completed", mismatched_snapshot)
+    with pytest.raises(SqliteTaskStoreError, match="不可变"):
+        store.complete_with_snapshot(second.id, "completed", reassigned_snapshot)
+
+    assert store.get_task(second.id) == second
+    assert store.list_snapshots(second.id) == []
+    assert store.list_snapshots(first.id) == [first_snapshot]
+
+
+def test_recovered_task_cannot_complete_or_attach_a_snapshot(tmp_path):
+    store = SqliteTaskStore(tmp_path / "index.sqlite3")
+    record = task()
+    snapshot = SnapshotRecord(
+        id=str(uuid4()), task_id=record.id, verified=True, created_at=NOW
+    )
+    store.create_task(record)
+    assert store.mark_active_tasks_interrupted(NOW) == [record.id]
+
+    with pytest.raises(TaskTransitionError):
+        store.complete_with_snapshot(record.id, "partial", snapshot)
+
+    assert store.get_task(record.id).state == "interrupted"
+    assert store.list_snapshots(record.id) == []
 
 
 def test_schema_constraint_allows_only_one_active_task(tmp_path):

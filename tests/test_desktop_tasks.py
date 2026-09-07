@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from inspect import Parameter, signature
+from inspect import signature
 from multiprocessing import Event, get_context
 from pathlib import Path
 from threading import Event as ThreadEvent
@@ -363,13 +363,8 @@ def test_task_store_protocol_matches_task4_sqlite_store(tmp_path: Path) -> None:
         created_at=record.updated_at,
     )
     list_events_parameters = tuple(signature(TaskStore.list_events).parameters.values())
-    list_events_arguments = (
-        record.id,
-        *(
-            parameter.default
-            for parameter in list_events_parameters[2:]
-            if parameter.default is not Parameter.empty
-        ),
+    complete_parameters = tuple(
+        signature(TaskStore.complete_with_snapshot).parameters.values()
     )
 
     assert store.create_task(record) == record
@@ -377,9 +372,27 @@ def test_task_store_protocol_matches_task4_sqlite_store(tmp_path: Path) -> None:
     assert store.list_tasks() == [record]
     assert store.update_task(record) == record
     assert store.append_event(event) is None
-    assert store.list_events(*list_events_arguments) == [event]
+    assert [parameter.name for parameter in list_events_parameters] == [
+        "self",
+        "task_id",
+        "after_sequence",
+    ]
+    assert list_events_parameters[-1].default is None
+    assert [item.id for item in store.list_events(record.id, after_sequence=None)] == [
+        event.id
+    ]
     assert store.upsert_snapshot(snapshot) == snapshot
-    assert store.mark_active_tasks_interrupted(record.updated_at) == [record.id]
+    assert [parameter.name for parameter in complete_parameters] == [
+        "self",
+        "task_id",
+        "state",
+        "snapshot",
+    ]
+    assert (
+        store.complete_with_snapshot(record.id, "completed", snapshot).state
+        == "completed"
+    )
+    assert store.mark_active_tasks_interrupted(record.updated_at) == []
 
 
 def test_worker_safely_reports_a_parent_manifest_failure(tmp_path: Path) -> None:

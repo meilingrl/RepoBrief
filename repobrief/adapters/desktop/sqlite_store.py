@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import RLock
+from typing import Literal
 from uuid import UUID, uuid4
 
 from repobrief.application.desktop.models import (
@@ -17,6 +18,7 @@ from repobrief.application.desktop.models import (
     TaskEvent,
     TaskRecord,
     TaskRequest,
+    TaskTransitionError,
     transition_task,
 )
 from repobrief.domain.errors import InputError
@@ -177,20 +179,69 @@ class SqliteTaskStore:
         with self._write_transaction() as connection:
             self._insert_event(connection, event)
 
-    def list_events(self, task_id: str) -> list[TaskEvent]:
-        """List retained events in chronological order."""
+    def list_events(
+        self,
+        task_id: str,
+        after_sequence: int | None = None,
+    ) -> list[TaskEvent]:
+        """List retained events strictly after an opaque durable cursor."""
 
         self._validate_uuid4(task_id, "任务 ID")
+        cursor = self._event_cursor_after(after_sequence)
         with self._connection_lock:
             rows = self._connection.execute(
                 """
                 SELECT * FROM task_events
-                WHERE task_id = ?
-                ORDER BY occurred_at ASC, sequence ASC
+                WHERE task_id = ? AND sequence > ?
+                ORDER BY sequence ASC
                 """,
-                (task_id,),
+                (task_id, cursor),
             ).fetchall()
         return [self._event_from_row(row) for row in rows]
+
+    def complete_with_snapshot(
+        self,
+        task_id: str,
+        state: Literal["completed", "partial"],
+        snapshot: SnapshotRecord,
+    ) -> TaskRecord:
+        """Atomically index a published snapshot and terminally complete a task."""
+
+        self._validate_uuid4(task_id, "任务 ID")
+        self._validate_snapshot(snapshot)
+        if state not in {"completed", "partial"}:
+            raise TaskTransitionError(f"不允许以 {state} 完成任务")
+        if snapshot.task_id != task_id:
+            raise SqliteTaskStoreError("任务和快照 ID 必须匹配")
+
+        with self._write_transaction() as connection:
+            row = connection.execute(
+                "SELECT * FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            if row is None:
+                raise self._missing_task(task_id)
+            existing = self._task_from_row(row)
+            if existing.state != "running":
+                raise TaskTransitionError(f"不允许从 {existing.state} 完成任务")
+            if snapshot.created_at < existing.updated_at:
+                raise SqliteTaskStoreError("快照创建时间不能早于任务更新时间")
+
+            terminal = transition_task(existing, state, snapshot.created_at)
+            self._upsert_snapshot_index(connection, snapshot)
+            connection.execute(
+                """
+                UPDATE tasks
+                SET state = ?, updated_at = ?, terminal_reason = NULL, snapshot_id = ?
+                WHERE id = ?
+                """,
+                (
+                    terminal.state,
+                    self._datetime_to_text(terminal.updated_at),
+                    snapshot.id,
+                    task_id,
+                ),
+            )
+        return self.get_task(task_id) or self._missing_task(task_id)
 
     def upsert_snapshot(self, snapshot: SnapshotRecord) -> SnapshotRecord:
         """Persist one snapshot index entry and atomically attach it to its task."""
@@ -202,27 +253,7 @@ class SqliteTaskStore:
             ).fetchone()
             if task_exists is None:
                 raise self._missing_task(snapshot.task_id)
-            existing = connection.execute(
-                "SELECT * FROM snapshots WHERE id = ?", (snapshot.id,)
-            ).fetchone()
-            if existing is not None and (
-                existing["task_id"] != snapshot.task_id
-                or existing["created_at"] != self._datetime_to_text(snapshot.created_at)
-            ):
-                raise SqliteTaskStoreError("不可变快照索引不能重新分配")
-            connection.execute(
-                """
-                INSERT INTO snapshots (id, task_id, verified, created_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET verified = excluded.verified
-                """,
-                (
-                    snapshot.id,
-                    snapshot.task_id,
-                    int(snapshot.verified),
-                    self._datetime_to_text(snapshot.created_at),
-                ),
-            )
+            self._upsert_snapshot_index(connection, snapshot)
             connection.execute(
                 "UPDATE tasks SET snapshot_id = ? WHERE id = ?",
                 (snapshot.id, snapshot.task_id),
@@ -414,12 +445,37 @@ class SqliteTaskStore:
                 WHERE sequence IN (
                     SELECT sequence FROM task_events
                     WHERE task_id = ?
-                    ORDER BY occurred_at ASC, sequence ASC
+                    ORDER BY sequence ASC
                     LIMIT ?
                 )
                 """,
                 (event.task_id, excess),
             )
+
+    def _upsert_snapshot_index(
+        self, connection: sqlite3.Connection, snapshot: SnapshotRecord
+    ) -> None:
+        existing = connection.execute(
+            "SELECT * FROM snapshots WHERE id = ?", (snapshot.id,)
+        ).fetchone()
+        if existing is not None and (
+            existing["task_id"] != snapshot.task_id
+            or existing["created_at"] != self._datetime_to_text(snapshot.created_at)
+        ):
+            raise SqliteTaskStoreError("不可变快照索引不能重新分配")
+        connection.execute(
+            """
+            INSERT INTO snapshots (id, task_id, verified, created_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET verified = excluded.verified
+            """,
+            (
+                snapshot.id,
+                snapshot.task_id,
+                int(snapshot.verified),
+                self._datetime_to_text(snapshot.created_at),
+            ),
+        )
 
     @staticmethod
     def _request_to_json(request: TaskRequest) -> str:
@@ -495,6 +551,14 @@ class SqliteTaskStore:
         if parsed.version != 4 or str(parsed) != value:
             raise InputError(f"{label}必须是 canonical UUID4 字符串")
 
+    @staticmethod
+    def _event_cursor_after(value: int | None) -> int:
+        if value is None:
+            return 0
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise InputError("事件游标必须是非负整数")
+        return value
+
     def _validate_task(self, task: TaskRecord) -> None:
         self._validate_uuid4(task.id, "任务 ID")
         if task.snapshot_id is not None:
@@ -540,13 +604,16 @@ class SqliteTaskStore:
 
     def _event_from_row(self, row: sqlite3.Row) -> TaskEvent:
         try:
-            return TaskEvent(
+            event = TaskEvent(
                 id=row["id"],
                 task_id=row["task_id"],
                 phase=row["phase"],
                 occurred_at=self._datetime_from_text(row["occurred_at"]),
                 message=row["message"],
+                cursor=row["sequence"],
             )
+            self._validate_event(event)
+            return event
         except (InputError, KeyError, TypeError, ValueError) as error:
             raise SqliteTaskStoreError("任务事件索引已损坏") from error
 
