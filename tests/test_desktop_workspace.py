@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import stat
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,8 @@ from repobrief.adapters.desktop.workspace import (
     DesktopWorkspace,
     WorkspaceIntegrityError,
 )
+from repobrief.application.desktop.models import TaskRecord, TaskRequest
+from repobrief.application.models import DatasetSummary, ReportResult
 
 
 def sha256(path: Path) -> str:
@@ -108,6 +111,233 @@ def rewrite_manifest(
     except ValueError:
         manifest_bytes = canonical_json_bytes(manifest, allow_nan=True)
     manifest_path.write_bytes(manifest_bytes)
+
+
+def desktop_task(
+    *, task_id: str = "00000000-0000-4000-8000-000000000001"
+) -> TaskRecord:
+    """Return one immutable task record with non-default request facts."""
+
+    return TaskRecord(
+        id=task_id,
+        state="running",
+        created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        request=TaskRequest.from_input(
+            "owner/repo",
+            from_date="2025-01-01",
+            to_date="2025-12-31",
+            branch="release/2025",
+            max_pages=37,
+        ),
+    )
+
+
+def controlled_report_result(
+    workspace: DesktopWorkspace, task: TaskRecord
+) -> tuple[Path, ReportResult]:
+    """Write the minimal controlled raw and analysis evidence for one task."""
+
+    request = workspace.report_request_for(task)
+    staging = workspace.task_staging(task.id)
+    raw_manifest = request.data_dir / "snapshot" / "manifest.json"
+    selection = request.data_dir / "selection.json"
+    processed = request.processed_dir / "run-1"
+    report = request.output_dir / "run-1" / "report.md"
+    metadata = processed / "analysis-metadata.json"
+    raw_manifest.parent.mkdir(parents=True)
+    processed.mkdir(parents=True)
+    report.parent.mkdir(parents=True)
+    raw_manifest.write_text(
+        json.dumps(
+            {
+                "manifest_schema_version": 1,
+                "repository": "owner/repo",
+                "branch": "release/2025",
+                "requested_from": "2025-01-01T00:00:00Z",
+                "requested_to_exclusive": "2026-01-01T00:00:00Z",
+                "collected_at": "2026-01-01T00:00:00Z",
+                "max_pages": 37,
+                "status": "complete",
+                "datasets": {
+                    "commits": {
+                        "completeness": "complete",
+                        "files": [{"sha256": "a" * 64}],
+                    }
+                },
+                "url": "https://api.github.com/repos/owner/repo",
+            }
+        ),
+        encoding="utf-8",
+    )
+    selection.write_text(
+        json.dumps(
+            {
+                "selection_schema_version": 1,
+                "selected_at": "2026-01-01T00:00:00Z",
+                "data_source": "api",
+                "manifest": "snapshot/manifest.json",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (processed / "metrics.json").write_text('{"score": 1}', encoding="utf-8")
+    metadata.write_text(
+        json.dumps(
+            {
+                "repository": "owner/repo",
+                "branch": "release/2025",
+                "requested_from": "2025-01-01T00:00:00Z",
+                "requested_to_exclusive": "2026-01-01T00:00:00Z",
+                "collected_at": "2026-01-01T00:00:00Z",
+                "analyzer_version": "0.1.0",
+                "raw_manifest_schema_version": 1,
+                "raw_hashes": {"commits": ["a" * 64]},
+                "actual_budget": {"max_pages": 37},
+                "triggered_limits": [],
+                "datasets": {"commits": {"effective_completeness": "complete"}},
+                "diagnostics": {
+                    "machine": "/Users/secret-machine",
+                    "token": "Bearer private-token",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    report.write_text("facts", encoding="utf-8")
+    return staging, ReportResult(
+        report_path=report,
+        processed_dir=processed,
+        selection_path=selection,
+        status="complete",
+        data_source="api",
+        collected_at="untrusted-result-time",
+        datasets=(DatasetSummary("commits", "complete"),),
+    )
+
+
+def test_report_request_for_uses_only_the_task_controlled_staging_roots(
+    tmp_path: Path,
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    task = desktop_task()
+
+    request = workspace.report_request_for(task)
+    staging = workspace.task_staging(task.id)
+
+    assert request.repository == "owner/repo"
+    assert request.requested_from == task.request.requested_from
+    assert request.requested_to_exclusive == task.request.requested_to_exclusive
+    assert request.branch == "release/2025"
+    assert request.max_pages == 37
+    assert request.data_dir == staging / "raw"
+    assert request.processed_dir == staging / "processed"
+    assert request.output_dir == staging / "output"
+    assert all(
+        root.parent == staging
+        for root in (request.data_dir, request.processed_dir, request.output_dir)
+    )
+
+
+def test_manifest_for_derives_only_controlled_metadata_and_relative_evidence(
+    tmp_path: Path,
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    task = desktop_task()
+    staging, result = controlled_report_result(workspace, task)
+
+    manifest = workspace.manifest_for(task, result, staging)
+    serialized = json.dumps(manifest, sort_keys=True)
+
+    assert manifest["repository"] == "owner/repo"
+    assert manifest["branch"] == "release/2025"
+    assert manifest["requested_from"] == "2025-01-01T00:00:00Z"
+    assert manifest["requested_to_exclusive"] == "2026-01-01T00:00:00Z"
+    assert manifest["collected_at"] == "2026-01-01T00:00:00Z"
+    assert manifest["dataset_completeness"] == {"commits": "complete"}
+    assert manifest["raw_hashes"] == {"commits": ["a" * 64]}
+    assert manifest["actual_budget"] == {"max_pages": 37}
+    assert {item["path"] for item in manifest["files"]} == {
+        "raw/selection.json",
+        "raw/snapshot/manifest.json",
+        "processed/run-1/analysis-metadata.json",
+        "processed/run-1/metrics.json",
+        "output/run-1/report.md",
+    }
+    assert str(staging) not in serialized
+    assert "private-token" not in serialized
+    assert "secret-machine" not in serialized
+    assert "https://" not in serialized
+    assert not (staging / "snapshot-manifest.json").exists()
+    assert list(workspace.snapshots_root.iterdir()) == []
+
+    snapshot = workspace.publish_snapshot(task.id, staging, manifest)
+    assert workspace.verify_snapshot(snapshot.id).verified is True
+
+
+@pytest.mark.parametrize(
+    "path_name", ["report_path", "processed_dir", "selection_path"]
+)
+def test_manifest_for_rejects_result_paths_outside_controlled_staging(
+    tmp_path: Path, path_name: str
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    task = desktop_task()
+    staging, result = controlled_report_result(workspace, task)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    paths = {
+        "report_path": result.report_path,
+        "processed_dir": result.processed_dir,
+        "selection_path": result.selection_path,
+    }
+    paths[path_name] = outside / paths[path_name].name
+    invalid_result = ReportResult(
+        report_path=paths["report_path"],
+        processed_dir=paths["processed_dir"],
+        selection_path=paths["selection_path"],
+        status=result.status,
+        data_source=result.data_source,
+        collected_at=result.collected_at,
+        datasets=result.datasets,
+    )
+
+    with pytest.raises(WorkspaceIntegrityError, match="受控|staging|路径"):
+        workspace.manifest_for(task, invalid_result, staging)
+
+    assert not (staging / "snapshot-manifest.json").exists()
+    assert list(workspace.snapshots_root.iterdir()) == []
+
+
+def test_discard_staging_removes_only_the_exact_task_tree_and_is_idempotent(
+    tmp_path: Path,
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    staging = workspace.task_staging("task-1")
+    retained = workspace.task_staging("task-2")
+    (staging / "raw" / "nested").mkdir(parents=True)
+    (staging / "raw" / "nested" / "evidence.json").write_text("facts", encoding="utf-8")
+    sentinel = retained / "keep.txt"
+    sentinel.write_text("keep", encoding="utf-8")
+
+    workspace.discard_staging("task-1")
+    workspace.discard_staging("task-1")
+
+    assert not staging.exists()
+    assert sentinel.read_text(encoding="utf-8") == "keep"
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    protected = outside / "protected.txt"
+    protected.write_text("protected", encoding="utf-8")
+    swapped = workspace.task_staging("task-3")
+    swapped.rmdir()
+    swapped.symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(WorkspaceIntegrityError, match="受控|目录|staging"):
+        workspace.discard_staging("task-3")
+
+    assert protected.read_text(encoding="utf-8") == "protected"
+    assert sentinel.read_text(encoding="utf-8") == "keep"
 
 
 @pytest.mark.parametrize("managed_child", ["staging", "snapshots", "exports", "trash"])
