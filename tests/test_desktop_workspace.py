@@ -21,6 +21,7 @@ from repobrief.adapters.desktop.workspace import (
 from repobrief.application.desktop.models import TaskRecord, TaskRequest
 from repobrief.application.models import DatasetSummary, ReportResult
 from repobrief.application.report import ReportService
+from repobrief.domain.errors import RequestFailure
 from repobrief.runtime import LocalBackend
 from tests.test_end_to_end import collection_client
 
@@ -465,6 +466,62 @@ def test_manifest_for_revalidates_input_hashes_after_enumerating_staging(
 
     assert mutated is True
     assert list(workspace.snapshots_root.iterdir()) == []
+
+
+def test_manifest_for_revalidates_analysis_metadata_after_enumerating_staging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    task = desktop_task()
+    staging, result = controlled_report_result(workspace, task)
+    metadata = result.processed_dir / "analysis-metadata.json"
+    original_inventory = workspace._inventory_tree_fd
+    mutated = False
+
+    def inventory_then_replace_metadata(*args: Any, **kwargs: Any):
+        nonlocal mutated
+        inventory = original_inventory(*args, **kwargs)
+        if not mutated:
+            metadata.write_text(
+                '{"authorization":"Bearer private-token"}\n', encoding="utf-8"
+            )
+            mutated = True
+        return inventory
+
+    monkeypatch.setattr(
+        workspace, "_inventory_tree_fd", inventory_then_replace_metadata
+    )
+
+    with pytest.raises(WorkspaceIntegrityError, match="metadata|字段|有效"):
+        workspace.manifest_for(task, result, staging)
+
+    assert mutated is True
+    assert list(workspace.snapshots_root.iterdir()) == []
+
+
+def test_manifest_for_accepts_normalized_github_http_failure_in_partial_evidence(
+    tmp_path: Path,
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    task = TaskRecord(
+        id="00000000-0000-4000-8000-000000000003",
+        state="running",
+        created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        request=TaskRequest.from_input(
+            "example/project", from_date="2025-01-01", to_date="2025-12-31"
+        ),
+    )
+    client = collection_client()
+    client.outcomes[-1] = RequestFailure(
+        "http_error", "GitHub API returned HTTP 500", status_code=500
+    )
+    request = workspace.report_request_for(task)
+
+    result = ReportService(LocalBackend(client)).run(request)
+
+    assert result.status == "partial"
+    manifest = workspace.manifest_for(task, result, workspace.task_staging(task.id))
+    assert manifest["dataset_completeness"]["releases"] == "unavailable"
 
 
 @pytest.mark.parametrize("location", ["limitation_note", "chart_note"])

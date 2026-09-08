@@ -51,8 +51,10 @@ _OPAQUE_CREDENTIAL_RE = re.compile(
     r"[A-Za-z0-9_-]{32,})\b"
 )
 _SAFE_METADATA_TEXT_RE = re.compile(
-    r"(?:[\u4e00-\u9fff0-9 ，。；、（）]+|Commit|Release|Issue|GitHub|API|"
-    r"sha|committer_date|open|closed|state|page|cap)+"
+    r"(?:[\u4e00-\u9fff0-9 ，。；、（）]+|Commit|Release|Issue|GitHub|API|HTTP|"
+    r"returned|Not|Found|Repository|is|empty|JSON|repository|latest_commit|"
+    r"commits|open_issues|closed_issues|releases|sha|committer_date|open|closed|"
+    r"state|page|cap|\.)+"
 )
 _DESKTOP_MANIFEST_FIELDS = frozenset(
     {
@@ -695,15 +697,41 @@ class DesktopWorkspace:
                         raise WorkspaceIntegrityError(
                             "report 结果未保留在受控 staging 中"
                         )
+                    metadata_bytes = self._read_relative_bytes_fd(
+                        staging_fd, metadata_relative
+                    )
+                    metadata = self._decode_json_object(
+                        metadata_bytes, "analysis metadata"
+                    )
+                    metadata_sha256 = hashlib.sha256(metadata_bytes).hexdigest()
+                    self._validate_analysis_metadata_schema(metadata)
+                    manifest = self._manifest_from_controlled_metadata(
+                        task,
+                        raw_manifest,
+                        metadata,
+                    )
                     manifest["files"] = [
                         {
                             "path": relative,
-                            "sha256": self._sha256_relative_file_fd(
-                                staging_fd, relative
+                            "sha256": (
+                                metadata_sha256
+                                if relative == metadata_relative
+                                else self._sha256_relative_file_fd(staging_fd, relative)
                             ),
                         }
                         for relative in sorted(actual_files)
                     ]
+                    self._require_report_result_matches_metadata(
+                        result,
+                        metadata,
+                        selection,
+                        raw_manifest,
+                        staging_fd=staging_fd,
+                        selection_relative=selection_relative,
+                        raw_manifest_relative=raw_manifest_relative,
+                        processed_under_root=processed_under_root,
+                        report_under_root=report_under_root,
+                    )
                     self._verify_raw_manifest_files(
                         staging_fd, raw_manifest_relative, raw_manifest
                     )
@@ -1343,13 +1371,19 @@ class DesktopWorkspace:
     ) -> dict[str, Any]:
         try:
             content = self._read_relative_bytes_fd(root_fd, relative)
+        except OSError as error:
+            raise WorkspaceIntegrityError(f"无法读取有效 {label}") from error
+        return self._decode_json_object(content, label)
+
+    def _decode_json_object(self, content: bytes, label: str) -> dict[str, Any]:
+        try:
             value = json.loads(
                 content.decode("utf-8"),
                 object_pairs_hook=_reject_duplicate_json_keys,
                 parse_constant=_reject_json_constant,
                 parse_float=_parse_json_float,
             )
-        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        except (UnicodeError, json.JSONDecodeError) as error:
             raise WorkspaceIntegrityError(f"无法读取有效 {label}") from error
         if not isinstance(value, dict):
             raise WorkspaceIntegrityError(f"{label} 必须是 JSON 对象")
