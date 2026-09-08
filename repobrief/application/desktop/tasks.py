@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -29,6 +30,10 @@ from repobrief.application.desktop.ports import (
 
 class ActiveTaskError(RuntimeError):
     """Raised when submission would create a second active task."""
+
+
+class PreflightError(RuntimeError):
+    """Raised when an observed preflight condition blocks task startup."""
 
 
 @dataclass(frozen=True)
@@ -92,6 +97,8 @@ class TaskService:
 
             timestamp = self._timestamp()
             preflight = self._record_preflight()
+            if preflight.network in {"offline", "unavailable"}:
+                raise PreflightError("network is unavailable")
             validating = TaskRecord(
                 request=request,
                 state="validating",
@@ -101,11 +108,16 @@ class TaskService:
             try:
                 self.store.create_task(validating)
             except Exception as error:
-                if self._active_task_exists():
+                if self._is_active_task_constraint(error):
                     raise ActiveTaskError("a desktop task is already active") from error
                 raise
             self._preflights[validating.id] = preflight
-            self._append_event(validating.id, "validating", timestamp)
+            self._append_event(
+                validating.id,
+                "validating",
+                timestamp,
+                message=self._preflight_message(preflight),
+            )
 
             running = transition_task(validating, "running", timestamp)
             running = self.store.update_task(running)
@@ -205,7 +217,9 @@ class TaskService:
 
     def _handle_outcome(self, task: TaskRecord, outcome: WorkerOutcome) -> None:
         if task.state in {"completed", "partial"}:
-            self._cleanup(task.id)
+            # A Workspace can discard by task ID but does not expose whether
+            # this late outcome's staging is still disposable.  Do not guess
+            # from a path and risk deleting a published snapshot.
             return
         if task.state in {"failed", "interrupted"}:
             self._cleanup(task.id)
@@ -301,14 +315,19 @@ class TaskService:
         task_id: str,
         phase: TaskPhase,
         timestamp: datetime,
+        message: str | None = None,
     ) -> None:
-        self.store.append_event(
-            TaskEvent(
-                task_id=task_id,
-                phase=phase,
-                occurred_at=timestamp,
+        try:
+            self.store.append_event(
+                TaskEvent(
+                    task_id=task_id,
+                    phase=phase,
+                    occurred_at=timestamp,
+                    message=message,
+                )
             )
-        )
+        except Exception:  # noqa: BLE001 - events cannot block durable state.
+            return
 
     def _record_preflight(self) -> Preflight:
         # Ask only for the boolean status.  The token itself never enters the
@@ -322,7 +341,7 @@ class TaskService:
             observed = None
         preflight = Preflight(
             free_bytes=observed,
-            network=self._probe_status(self._network_probe),
+            network=self._network_status(self._network_probe),
             rate_limit=self._probe_status(self._rate_limit_probe),
         )
         if self._preflight_observer is not None:
@@ -394,8 +413,71 @@ class TaskService:
             return "unknown"
         return str(observed)[:200]
 
+    @classmethod
+    def _network_status(cls, probe: Callable[[], Any] | None) -> str:
+        status = cls._probe_status(probe)
+        return status if status in {"online", "offline", "unavailable"} else "unknown"
+
+    @staticmethod
+    def _is_active_task_constraint(error: Exception) -> bool:
+        return "UNIQUE constraint failed: index 'one_active_task'" in str(error)
+
+    @staticmethod
+    def _preflight_message(preflight: Preflight) -> str:
+        return json.dumps(
+            {
+                "free_bytes": preflight.free_bytes,
+                "network": preflight.network,
+                "rate_limit": preflight.rate_limit,
+                "recommended_max_pages": preflight.recommended_max_pages,
+            },
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+
+    def _load_preflight(self, task_id: str) -> Preflight | None:
+        try:
+            events = self.store.list_events(task_id)
+        except Exception:  # noqa: BLE001 - persisted facts remain optional.
+            return None
+        for event in events:
+            if event.phase != "validating" or event.message is None:
+                continue
+            try:
+                value = json.loads(event.message)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(value, dict):
+                continue
+            free_bytes = value.get("free_bytes")
+            recommended_max_pages = value.get("recommended_max_pages")
+            network = value.get("network")
+            rate_limit = value.get("rate_limit")
+            if (
+                isinstance(free_bytes, bool)
+                or (free_bytes is not None and not isinstance(free_bytes, int))
+                or isinstance(recommended_max_pages, bool)
+                or not isinstance(recommended_max_pages, int)
+                or isinstance(network, bool)
+                or not isinstance(network, str)
+                or isinstance(rate_limit, bool)
+                or not isinstance(rate_limit, str)
+            ):
+                continue
+            return Preflight(
+                free_bytes=free_bytes,
+                network=network,
+                rate_limit=rate_limit,
+                recommended_max_pages=recommended_max_pages,
+            )
+        return None
+
     def _with_preflight(self, task: TaskRecord) -> TaskRecord:
         preflight = self._preflights.get(task.id)
+        if preflight is None:
+            preflight = self._load_preflight(task.id)
+            if preflight is not None:
+                self._preflights[task.id] = preflight
         if preflight is not None:
             object.__setattr__(task, "preflight", preflight)
         return task

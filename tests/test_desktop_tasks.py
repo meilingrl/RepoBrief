@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import sqlite3
 from datetime import datetime, timezone
 from inspect import signature
 from multiprocessing import Event, get_context
@@ -26,7 +28,11 @@ from repobrief.application.desktop.ports import (
     TaskStore,
     WorkerOutcome,
 )
-from repobrief.application.desktop.tasks import ActiveTaskError, TaskService
+from repobrief.application.desktop.tasks import (
+    ActiveTaskError,
+    PreflightError,
+    TaskService,
+)
 from repobrief.application.models import DatasetSummary, ReportRequest, ReportResult
 from repobrief.application.report import ReportCancelled, ReportService
 
@@ -576,9 +582,11 @@ class ServiceCredentials:
     def __init__(self, token: str | None = None) -> None:
         self.token = token
         self.token_configured_calls = 0
+        self.github_token_calls = 0
 
     def github_token(self) -> str | None:
-        return self.token
+        self.github_token_calls += 1
+        raise AssertionError("TaskService must not read the GitHub token")
 
     def token_configured(self) -> bool:
         self.token_configured_calls += 1
@@ -615,8 +623,25 @@ class RetryableDiscardWorkspace(ServiceWorkspace):
 
 class RacingStore(SqliteTaskStore):
     def create_task(self, record: TaskRecord) -> TaskRecord:
-        super().create_task(record)
-        raise RuntimeError("another task store won the active slot")
+        raise sqlite3.IntegrityError(
+            "UNIQUE constraint failed: index 'one_active_task'"
+        )
+
+
+class IOErrorStore(SqliteTaskStore):
+    def create_task(self, record: TaskRecord) -> TaskRecord:
+        raise OSError("database write failed")
+
+
+class EventFailingStore(SqliteTaskStore):
+    def __init__(self, path: Path) -> None:
+        super().__init__(path)
+        self.fail_event_writes = False
+
+    def append_event(self, event: TaskEvent) -> None:
+        if self.fail_event_writes:
+            raise OSError("event journal unavailable")
+        super().append_event(event)
 
 
 def service_request(repository: str = "example/project") -> TaskRequest:
@@ -712,7 +737,76 @@ def test_task_service_records_injected_preflight_observations_without_token(
     assert record.preflight.rate_limit_status == "remaining:4999"
     assert observer.records == [record.preflight]
     assert credentials.token_configured_calls == 1
+    assert credentials.github_token_calls == 0
     assert "ghp_secret-token" not in repr(record)
+
+
+def test_task_service_restores_persisted_preflight_without_reading_token(
+    tmp_path: Path,
+) -> None:
+    credentials = ServiceCredentials("ghp_secret-token")
+    service, store, _, _ = make_service(
+        tmp_path,
+        credentials=credentials,
+        network_probe=lambda: "online",
+        rate_limit_probe=lambda: "remaining:4999",
+    )
+
+    created = service.submit(service_request())
+    validating = next(
+        event
+        for event in store.list_events(created.id)
+        if event.phase == "validating"
+    )
+    persisted = json.loads(validating.message or "null")
+    restarted, _, _, _ = make_service(tmp_path, store=store, credentials=credentials)
+
+    restored = restarted.get(created.id)
+
+    assert persisted == {
+        "free_bytes": 123456,
+        "network": "online",
+        "rate_limit": "remaining:4999",
+        "recommended_max_pages": 100,
+    }
+    assert "ghp_secret-token" not in (validating.message or "")
+    assert credentials.github_token_calls == 0
+    assert restored is not None
+    assert restored.preflight.free_bytes == 123456
+    assert restored.preflight.network_status == "online"
+    assert restored.preflight.rate_limit_status == "remaining:4999"
+    assert restored.preflight.recommended_max_pages == 100
+
+
+@pytest.mark.parametrize("network_status", ["offline", "unavailable"])
+def test_task_service_rejects_explicitly_unavailable_network_before_starting(
+    tmp_path: Path,
+    network_status: str,
+) -> None:
+    service, store, worker, _ = make_service(
+        tmp_path,
+        network_probe=lambda: network_status,
+    )
+
+    with pytest.raises(PreflightError, match="network"):
+        service.submit(service_request())
+
+    assert store.list_tasks() == []
+    assert worker.callbacks == {}
+
+
+def test_task_service_keeps_unrecognized_network_status_honestly_unknown(
+    tmp_path: Path,
+) -> None:
+    service, _, _, _ = make_service(
+        tmp_path,
+        network_probe=lambda: "not-a-probe-status",
+    )
+
+    record = service.submit(service_request())
+
+    assert record.state == "running"
+    assert record.preflight.network_status == "unknown"
 
 
 def test_task_service_preserves_staging_when_snapshot_publish_fails(
@@ -729,6 +823,21 @@ def test_task_service_preserves_staging_when_snapshot_publish_fails(
     assert workspace.discarded == []
 
 
+def test_task_service_does_not_cleanup_a_late_success_after_publish(
+    tmp_path: Path,
+) -> None:
+    workspace = ServiceWorkspace(tmp_path / "workspace")
+    service, _, worker, _ = make_service(tmp_path, workspace=workspace)
+    record = service.submit(service_request())
+    outcome = service_result(workspace, record.id)
+
+    worker.emit(record.id, outcome)
+    worker.emit(record.id, outcome)
+
+    assert service.get(record.id).state == "completed"
+    assert workspace.discarded == []
+
+
 def test_task_service_retries_cleanup_for_a_duplicate_terminal_outcome(
     tmp_path: Path,
 ) -> None:
@@ -741,20 +850,6 @@ def test_task_service_retries_cleanup_for_a_duplicate_terminal_outcome(
 
     assert workspace.discard_attempts == 2
     assert workspace.discarded == [record.id, record.id]
-
-
-def test_task_service_cleans_staging_for_a_late_success_outcome(
-    tmp_path: Path,
-) -> None:
-    service, _, worker, workspace = make_service(tmp_path)
-    record = service.submit(service_request())
-    outcome = service_result(workspace, record.id)
-
-    worker.emit(record.id, outcome)
-    worker.emit(record.id, outcome)
-
-    assert service.get(record.id).state == "completed"
-    assert workspace.discarded == [record.id]
 
 
 def test_task_service_honors_cancellation_requested_before_publish_commit(
@@ -811,6 +906,44 @@ def test_task_service_maps_cross_store_active_slot_race_to_active_task_error(
 
     with pytest.raises(ActiveTaskError):
         service.submit(service_request())
+
+
+def test_task_service_reraises_unrelated_task_store_errors(tmp_path: Path) -> None:
+    store = IOErrorStore(tmp_path / "index.sqlite3")
+    service, _, _, _ = make_service(tmp_path, store=store)
+
+    with pytest.raises(OSError, match="database write failed"):
+        service.submit(service_request())
+
+
+def test_task_service_completes_publish_when_event_writes_fail(tmp_path: Path) -> None:
+    store = EventFailingStore(tmp_path / "index.sqlite3")
+    service, _, worker, workspace = make_service(tmp_path, store=store)
+    record = service.submit(service_request())
+    store.fail_event_writes = True
+
+    worker.emit(record.id, service_result(workspace, record.id))
+
+    assert service.get(record.id).state == "completed"
+    assert workspace.published == [record.id]
+    assert workspace.discarded == []
+
+
+def test_task_service_cancels_and_cleans_up_when_event_writes_fail(
+    tmp_path: Path,
+) -> None:
+    store = EventFailingStore(tmp_path / "index.sqlite3")
+    service, _, worker, workspace = make_service(tmp_path, store=store)
+    record = service.submit(service_request())
+    store.fail_event_writes = True
+
+    cancelled = service.cancel(record.id)
+
+    assert cancelled is not None
+    assert cancelled.state == "cancelled"
+    assert service.get(record.id).state == "cancelled"
+    assert worker.cancelled == [record.id]
+    assert workspace.discarded == [record.id]
 
 
 def test_task_service_publishes_completed_outcome_and_replays_events(
