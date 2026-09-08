@@ -146,8 +146,8 @@ def controlled_report_result(
     raw_root = staging / "raw"
     raw_manifest = raw_root / "snapshot" / "manifest.json"
     selection = raw_root / "selection.json"
-    processed = request.processed_dir / "run-1"
-    report = request.output_dir / "run-1" / "report.md"
+    processed = request.processed_dir / "snapshot" / "run-1"
+    report = request.output_dir / "snapshot" / "run-1" / "report.md"
     metadata = processed / "analysis-metadata.json"
     raw_manifest.parent.mkdir(parents=True)
     processed.mkdir(parents=True)
@@ -158,6 +158,7 @@ def controlled_report_result(
                 "manifest_schema_version": 1,
                 "repository": "owner/repo",
                 "branch": "release/2025",
+                "snapshot_id": "snapshot",
                 "requested_from": "2025-01-01T00:00:00Z",
                 "requested_to_exclusive": "2026-01-01T00:00:00Z",
                 "collected_at": "2026-01-01T00:00:00Z",
@@ -185,12 +186,17 @@ def controlled_report_result(
         ),
         encoding="utf-8",
     )
-    (processed / "metrics.json").write_text('{"score": 1}', encoding="utf-8")
+    metrics = processed / "metrics.json"
+    metrics.write_text('{"score": 1}', encoding="utf-8")
     metadata.write_text(
         json.dumps(
             {
+                "analysis_schema_version": 1,
                 "repository": "owner/repo",
                 "branch": "release/2025",
+                "snapshot_id": "snapshot",
+                "analysis_id": "run-1",
+                "created_at": "2026-01-01T00:00:00Z",
                 "requested_from": "2025-01-01T00:00:00Z",
                 "requested_to_exclusive": "2026-01-01T00:00:00Z",
                 "collected_at": "2026-01-01T00:00:00Z",
@@ -199,7 +205,15 @@ def controlled_report_result(
                 "raw_hashes": {"commits": ["a" * 64]},
                 "actual_budget": {"max_pages": 37},
                 "triggered_limits": [],
+                "input": {
+                    "manifest": "snapshot/manifest.json",
+                    "manifest_sha256": sha256(raw_manifest),
+                    "selection_sha256": sha256(selection),
+                },
                 "datasets": {"commits": {"effective_completeness": "complete"}},
+                "csv_files": {},
+                "metrics": {"path": "metrics.json", "sha256": sha256(metrics)},
+                "artifacts": {"report": {"path": "report.md", "generated": True}},
                 "status": "complete",
                 "data_source": "api",
             }
@@ -295,12 +309,13 @@ def test_manifest_for_derives_only_controlled_metadata_and_relative_evidence(
     assert manifest["dataset_completeness"] == {"commits": "complete"}
     assert manifest["raw_hashes"] == {"commits": ["a" * 64]}
     assert manifest["actual_budget"] == {"max_pages": 37}
+    assert manifest["app_version"] == "0.1.0-preview.1"
     assert {item["path"] for item in manifest["files"]} == {
         "raw/selection.json",
         "raw/snapshot/manifest.json",
-        "processed/run-1/analysis-metadata.json",
-        "processed/run-1/metrics.json",
-        "output/run-1/report.md",
+        "processed/snapshot/run-1/analysis-metadata.json",
+        "processed/snapshot/run-1/metrics.json",
+        "output/snapshot/run-1/report.md",
     }
     assert not (staging / "snapshot-manifest.json").exists()
     assert list(workspace.snapshots_root.iterdir()) == []
@@ -363,13 +378,111 @@ def test_manifest_for_rejects_sensitive_analysis_diagnostics_before_publish_or_e
     }
     metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
 
-    with pytest.raises(WorkspaceIntegrityError, match="diagnostics|诊断"):
+    with pytest.raises(WorkspaceIntegrityError, match="metadata|字段|未声明"):
         workspace.manifest_for(task, result, staging)
 
     assert metadata_path.exists()
     assert staging.exists()
     assert list(workspace.snapshots_root.iterdir()) == []
     assert list(workspace.exports_root.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("location", "sensitive_value"),
+    [
+        ("top_level", "Bearer private-token"),
+        ("nested", "/Users/private-machine"),
+    ],
+)
+def test_manifest_for_rejects_unknown_sensitive_analysis_metadata_fields(
+    tmp_path: Path, location: str, sensitive_value: str
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    task = desktop_task()
+    staging, result = controlled_report_result(workspace, task)
+    metadata_path = result.processed_dir / "analysis-metadata.json"
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    if location == "top_level":
+        metadata["authorization"] = sensitive_value
+    else:
+        metadata["datasets"]["commits"]["machine_path"] = sensitive_value
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+    with pytest.raises(WorkspaceIntegrityError, match="metadata|字段|未声明"):
+        workspace.manifest_for(task, result, staging)
+
+    assert sensitive_value in metadata_path.read_text(encoding="utf-8")
+    assert list(workspace.snapshots_root.iterdir()) == []
+    assert list(workspace.exports_root.iterdir()) == []
+
+
+def test_manifest_for_rejects_report_path_that_disagrees_with_metadata_artifact(
+    tmp_path: Path,
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    task = desktop_task()
+    staging, result = controlled_report_result(workspace, task)
+    alternate = result.report_path.with_name("alternate.md")
+    alternate.write_text("unbound report", encoding="utf-8")
+    forged = ReportResult(
+        report_path=alternate,
+        processed_dir=result.processed_dir,
+        selection_path=result.selection_path,
+        status=result.status,
+        data_source=result.data_source,
+        collected_at=result.collected_at,
+        datasets=result.datasets,
+    )
+
+    with pytest.raises(WorkspaceIntegrityError, match="report|产物|路径"):
+        workspace.manifest_for(task, forged, staging)
+
+    assert alternate.read_text(encoding="utf-8") == "unbound report"
+    assert list(workspace.snapshots_root.iterdir()) == []
+
+
+@pytest.mark.parametrize("field", ["manifest_sha256", "selection_sha256"])
+def test_manifest_for_rejects_input_hash_chain_mismatch(
+    tmp_path: Path, field: str
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    task = desktop_task()
+    staging, result = controlled_report_result(workspace, task)
+    metadata_path = result.processed_dir / "analysis-metadata.json"
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    metadata["input"][field] = "f" * 64
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+    with pytest.raises(WorkspaceIntegrityError, match="input|哈希|selection"):
+        workspace.manifest_for(task, result, staging)
+
+    assert list(workspace.snapshots_root.iterdir()) == []
+
+
+def test_manifest_for_rejects_status_that_disagrees_with_dataset_reduction(
+    tmp_path: Path,
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    task = desktop_task()
+    staging, result = controlled_report_result(workspace, task)
+    metadata_path = result.processed_dir / "analysis-metadata.json"
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    metadata["datasets"]["commits"]["effective_completeness"] = "partial"
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+    forged = ReportResult(
+        report_path=result.report_path,
+        processed_dir=result.processed_dir,
+        selection_path=result.selection_path,
+        status="complete",
+        data_source=result.data_source,
+        collected_at=result.collected_at,
+        datasets=(DatasetSummary("commits", "partial"),),
+    )
+
+    with pytest.raises(WorkspaceIntegrityError, match="status|状态|完整性"):
+        workspace.manifest_for(task, forged, staging)
+
+    assert list(workspace.snapshots_root.iterdir()) == []
 
 
 @pytest.mark.parametrize(
@@ -456,6 +569,39 @@ def test_discard_staging_preflights_entire_tree_before_any_deletion(
     assert outside.read_text(encoding="utf-8") == "outside"
 
 
+def test_discard_staging_does_not_delete_evidence_when_tree_changes_after_preflight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    staging = workspace.task_staging("task-1")
+    regular = staging / "a-regular.txt"
+    regular.write_text("preserve", encoding="utf-8")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside", encoding="utf-8")
+    original_preflight = workspace._preflight_removable_tree_at
+    injected = False
+
+    def preflight_then_inject(*args: Any, **kwargs: Any) -> None:
+        nonlocal injected
+        original_preflight(*args, **kwargs)
+        if not injected and args[1] == "task-1":
+            (staging / "z-injected-symlink").symlink_to(outside)
+            injected = True
+
+    monkeypatch.setattr(
+        workspace, "_preflight_removable_tree_at", preflight_then_inject
+    )
+
+    workspace.discard_staging("task-1")
+
+    assert not staging.exists()
+    discarded = list(workspace.trash_root.iterdir())
+    assert len(discarded) == 1
+    assert (discarded[0] / "a-regular.txt").read_text(encoding="utf-8") == "preserve"
+    assert (discarded[0] / "z-injected-symlink").is_symlink()
+    assert outside.read_text(encoding="utf-8") == "outside"
+
+
 def test_manifest_for_rejects_staging_replaced_after_preflight(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -474,7 +620,7 @@ def test_manifest_for_rejects_staging_replaced_after_preflight(
         if label == "task staging" and not swapped:
             os.replace(staging, retained)
             shutil.copytree(retained, staging)
-            (staging / "output" / "run-1" / "report.md").write_text(
+            (staging / "output" / "snapshot" / "run-1" / "report.md").write_text(
                 "substituted facts", encoding="utf-8"
             )
             swapped = True
@@ -484,10 +630,10 @@ def test_manifest_for_rejects_staging_replaced_after_preflight(
     with pytest.raises(WorkspaceIntegrityError, match="task staging|受控|变化"):
         workspace.manifest_for(task, result, staging)
 
-    assert (retained / "output" / "run-1" / "report.md").read_text(
+    assert (retained / "output" / "snapshot" / "run-1" / "report.md").read_text(
         encoding="utf-8"
     ) == "facts"
-    assert (staging / "output" / "run-1" / "report.md").read_text(
+    assert (staging / "output" / "snapshot" / "run-1" / "report.md").read_text(
         encoding="utf-8"
     ) == "substituted facts"
     assert list(workspace.snapshots_root.iterdir()) == []

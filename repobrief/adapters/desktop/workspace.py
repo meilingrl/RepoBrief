@@ -23,13 +23,16 @@ from repobrief.application.desktop.models import SnapshotRecord, TaskRecord
 from repobrief.application.models import DatasetSummary, ReportRequest, ReportResult
 from repobrief.domain.analysis_rules import format_utc
 from repobrief.domain.schemas import (
+    ANALYSIS_SCHEMA_VERSION,
     ANALYZER_VERSION,
     EXPECTED_MANIFEST_SCHEMA_VERSION,
+    EXPECTED_SELECTION_SCHEMA_VERSION,
     REPOSITORY_RE,
     VALID_COMPLETENESS,
 )
 
 DESKTOP_MANIFEST_VERSION = 1
+DESKTOP_APP_VERSION = "0.1.0-preview.1"
 _MANIFEST_NAME = "snapshot-manifest.json"
 _MANAGED_CHILDREN = ("staging", "snapshots", "exports", "trash")
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
@@ -61,6 +64,51 @@ _DESKTOP_MANIFEST_FIELDS = frozenset(
 )
 _FILE_FIELDS = frozenset({"path", "sha256"})
 _LIMIT_FIELDS = frozenset({"name", "reason", "limit", "observed", "dataset"})
+_ANALYSIS_METADATA_FIELDS = frozenset(
+    {
+        "analysis_schema_version",
+        "analyzer_version",
+        "analysis_id",
+        "created_at",
+        "status",
+        "repository",
+        "branch",
+        "snapshot_id",
+        "requested_from",
+        "requested_to_exclusive",
+        "collected_at",
+        "data_source",
+        "raw_manifest_schema_version",
+        "raw_hashes",
+        "actual_budget",
+        "triggered_limits",
+        "input",
+        "datasets",
+        "csv_files",
+        "metrics",
+        "artifacts",
+    }
+)
+_ANALYSIS_INPUT_FIELDS = frozenset({"manifest", "manifest_sha256", "selection_sha256"})
+_ANALYSIS_DATASET_FIELDS = frozenset(
+    {
+        "collection_completeness",
+        "effective_completeness",
+        "raw_records",
+        "output_records",
+        "excluded_counts",
+        "field_missing_counts",
+        "limitation_notes",
+        "pages_fetched",
+        "actual_from",
+        "actual_to",
+    }
+)
+_CSV_FILE_FIELDS = frozenset({"path", "rows", "columns", "sha256"})
+_METRICS_FIELDS = frozenset({"path", "sha256"})
+_REPORT_ARTIFACT_FIELDS = frozenset({"path", "generated"})
+_CHART_ARTIFACT_FIELDS = frozenset({"path", "generated", "status", "sha256", "note"})
+_CHART_ARTIFACT_NAMES = frozenset({"commits_by_month", "open_issue_age_distribution"})
 _DIRECTORY_FLAGS = (
     os.O_RDONLY
     | getattr(os, "O_DIRECTORY", 0)
@@ -582,13 +630,22 @@ class DesktopWorkspace:
                     metadata = self._read_json_relative_fd(
                         staging_fd, metadata_relative, "analysis metadata"
                     )
+                    self._validate_analysis_metadata_schema(metadata)
                     manifest = self._manifest_from_controlled_metadata(
                         task,
                         raw_manifest,
                         metadata,
                     )
                     self._require_report_result_matches_metadata(
-                        result, metadata, selection
+                        result,
+                        metadata,
+                        selection,
+                        raw_manifest,
+                        staging_fd=staging_fd,
+                        selection_relative=selection_relative,
+                        raw_manifest_relative=raw_manifest_relative,
+                        processed_under_root=processed_under_root,
+                        report_under_root=report_under_root,
                     )
 
                     actual_files, actual_directories, _ = self._inventory_tree_fd(
@@ -646,12 +703,15 @@ class DesktopWorkspace:
             raise WorkspaceIntegrityError("无法安全读取 task staging") from error
 
     def discard_staging(self, task_id: str) -> None:
-        """Remove only one controlled staging tree without following symlinks."""
+        """Atomically hand one staging tree to controlled recoverable trash."""
 
         task_id = self._validate_id(task_id, "task ID")
         self._assert_managed_roots()
         try:
-            with self._managed_root_fd("staging") as staging_parent_fd:
+            with (
+                self._managed_root_fd("staging") as staging_parent_fd,
+                self._managed_root_fd("trash") as trash_fd,
+            ):
                 try:
                     details = os.stat(
                         task_id,
@@ -666,17 +726,35 @@ class DesktopWorkspace:
                     ) from error
                 if stat.S_ISLNK(details.st_mode) or not stat.S_ISDIR(details.st_mode):
                     raise WorkspaceIntegrityError("task staging 不是受控目录")
-                self._preflight_removable_tree_at(
-                    staging_parent_fd,
-                    task_id,
-                    expected_identity=_identity(details),
+                staging_fd = self._open_directory_at(
+                    staging_parent_fd, task_id, "task staging"
                 )
-                self._remove_tree_entry_at(
-                    staging_parent_fd,
-                    task_id,
-                    expected_identity=_identity(details),
-                )
+                try:
+                    self._require_entry_matches_fd(
+                        staging_parent_fd, task_id, staging_fd, "task staging"
+                    )
+                    self._preflight_removable_tree_at(
+                        staging_parent_fd,
+                        task_id,
+                        expected_identity=_identity(details),
+                    )
+                    self._require_entry_matches_fd(
+                        staging_parent_fd, task_id, staging_fd, "task staging"
+                    )
+                    self._require_same_managed_root_fd("staging", staging_parent_fd)
+                    self._require_same_managed_root_fd("trash", trash_fd)
+                    discarded_name = f"staging-{task_id}-{uuid4().hex}"
+                    _rename_no_replace_at(
+                        staging_parent_fd,
+                        task_id,
+                        trash_fd,
+                        discarded_name,
+                        destination=self.trash_root / discarded_name,
+                    )
+                finally:
+                    _close_descriptor_quietly(staging_fd)
                 self._require_same_managed_root_fd("staging", staging_parent_fd)
+                self._require_same_managed_root_fd("trash", trash_fd)
         except WorkspaceIntegrityError:
             raise
         except OSError as error:
@@ -1254,6 +1332,198 @@ class DesktopWorkspace:
         self._ensure_finite_json_values(value)
         return value
 
+    @staticmethod
+    def _require_exact_metadata_fields(
+        value: Any, fields: frozenset[str], label: str
+    ) -> dict[str, Any]:
+        if not isinstance(value, dict) or set(value) != fields:
+            raise WorkspaceIntegrityError(f"{label} 字段不完整或包含未声明字段")
+        return value
+
+    @classmethod
+    def _validate_nonnegative_integer(cls, value: Any, label: str) -> None:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise WorkspaceIntegrityError(f"{label} 必须是非负整数")
+
+    @classmethod
+    def _validate_count_mapping(cls, value: Any, label: str) -> None:
+        if not isinstance(value, dict):
+            raise WorkspaceIntegrityError(f"{label} 必须是对象")
+        for name, count in value.items():
+            cls._safe_key(name, label)
+            cls._validate_nonnegative_integer(count, label)
+
+    def _validate_analysis_metadata_schema(self, metadata: dict[str, Any]) -> None:
+        """Allow only the fixed, non-sensitive analysis metadata schema."""
+
+        self._require_exact_metadata_fields(
+            metadata, _ANALYSIS_METADATA_FIELDS, "analysis metadata"
+        )
+        schema_version = metadata["analysis_schema_version"]
+        if (
+            isinstance(schema_version, bool)
+            or not isinstance(schema_version, int)
+            or schema_version != ANALYSIS_SCHEMA_VERSION
+        ):
+            raise WorkspaceIntegrityError("analysis metadata schema 无效")
+        analyzer_version = self._version(
+            metadata["analyzer_version"], "analysis metadata analyzer_version"
+        )
+        if analyzer_version != ANALYZER_VERSION:
+            raise WorkspaceIntegrityError("analysis metadata analyzer_version 无效")
+        self._validate_id(metadata["analysis_id"], "analysis ID")
+        self._format_time(
+            metadata["created_at"],
+            "analysis metadata created_at",
+            require_canonical=True,
+        )
+        if metadata["status"] not in {"complete", "partial"}:
+            raise WorkspaceIntegrityError("analysis metadata status 无效")
+        if not isinstance(metadata["repository"], str) or not REPOSITORY_RE.fullmatch(
+            metadata["repository"]
+        ):
+            raise WorkspaceIntegrityError("analysis metadata repository 无效")
+        self._validate_branch(metadata["branch"])
+        self._validate_id(metadata["snapshot_id"], "analysis snapshot ID")
+        for field in ("requested_from", "requested_to_exclusive", "collected_at"):
+            self._format_time(
+                metadata[field], f"analysis metadata {field}", require_canonical=True
+            )
+        if metadata["data_source"] not in {"api", "cache"}:
+            raise WorkspaceIntegrityError("analysis metadata data_source 无效")
+        raw_schema = metadata["raw_manifest_schema_version"]
+        if (
+            isinstance(raw_schema, bool)
+            or not isinstance(raw_schema, int)
+            or raw_schema != EXPECTED_MANIFEST_SCHEMA_VERSION
+        ):
+            raise WorkspaceIntegrityError("analysis metadata raw manifest schema 无效")
+        self._validate_raw_hashes(metadata["raw_hashes"])
+        self._validate_actual_budget(metadata["actual_budget"])
+        self._validate_limits(metadata["triggered_limits"])
+
+        analysis_input = self._require_exact_metadata_fields(
+            metadata["input"], _ANALYSIS_INPUT_FIELDS, "analysis metadata input"
+        )
+        self._safe_relative_path(analysis_input["manifest"])
+        for field in ("manifest_sha256", "selection_sha256"):
+            if not isinstance(analysis_input[field], str) or not _SHA256_RE.fullmatch(
+                analysis_input[field]
+            ):
+                raise WorkspaceIntegrityError(f"analysis metadata input {field} 无效")
+
+        datasets = metadata["datasets"]
+        if not isinstance(datasets, dict) or not datasets:
+            raise WorkspaceIntegrityError("analysis metadata datasets 无效")
+        for name, quality in datasets.items():
+            self._safe_key(name, "analysis dataset")
+            if (
+                not isinstance(quality, dict)
+                or "effective_completeness" not in quality
+                or not set(quality).issubset(_ANALYSIS_DATASET_FIELDS)
+            ):
+                raise WorkspaceIntegrityError(
+                    "analysis metadata dataset 包含未声明字段"
+                )
+            for field in ("collection_completeness", "effective_completeness"):
+                if field in quality and quality[field] not in VALID_COMPLETENESS:
+                    raise WorkspaceIntegrityError("analysis metadata dataset 状态无效")
+            for field in ("raw_records", "output_records", "pages_fetched"):
+                if field in quality:
+                    self._validate_nonnegative_integer(
+                        quality[field], f"analysis metadata dataset {field}"
+                    )
+            for field in ("excluded_counts", "field_missing_counts"):
+                if field in quality:
+                    self._validate_count_mapping(
+                        quality[field], f"analysis metadata dataset {field}"
+                    )
+            if "limitation_notes" in quality:
+                notes = quality["limitation_notes"]
+                if not isinstance(notes, list):
+                    raise WorkspaceIntegrityError(
+                        "analysis metadata dataset limitation_notes 无效"
+                    )
+                for note in notes:
+                    self._safe_metadata_text(
+                        note, "analysis metadata dataset limitation note"
+                    )
+            for field in ("actual_from", "actual_to"):
+                if quality.get(field) is not None:
+                    self._format_time(
+                        quality[field],
+                        f"analysis metadata dataset {field}",
+                        require_canonical=True,
+                    )
+
+        csv_files = metadata["csv_files"]
+        if not isinstance(csv_files, dict):
+            raise WorkspaceIntegrityError("analysis metadata csv_files 无效")
+        for name, item in csv_files.items():
+            self._safe_key(name, "analysis CSV")
+            item = self._require_exact_metadata_fields(
+                item, _CSV_FILE_FIELDS, "analysis metadata CSV"
+            )
+            self._safe_relative_path(item["path"])
+            self._validate_nonnegative_integer(
+                item["rows"], "analysis metadata CSV rows"
+            )
+            if not isinstance(item["columns"], list):
+                raise WorkspaceIntegrityError("analysis metadata CSV columns 无效")
+            for column in item["columns"]:
+                self._safe_key(column, "analysis metadata CSV column")
+            if not isinstance(item["sha256"], str) or not _SHA256_RE.fullmatch(
+                item["sha256"]
+            ):
+                raise WorkspaceIntegrityError("analysis metadata CSV hash 无效")
+
+        metrics = self._require_exact_metadata_fields(
+            metadata["metrics"], _METRICS_FIELDS, "analysis metadata metrics"
+        )
+        self._safe_relative_path(metrics["path"])
+        if not isinstance(metrics["sha256"], str) or not _SHA256_RE.fullmatch(
+            metrics["sha256"]
+        ):
+            raise WorkspaceIntegrityError("analysis metadata metrics hash 无效")
+
+        artifacts = metadata["artifacts"]
+        if (
+            not isinstance(artifacts, dict)
+            or "report" not in artifacts
+            or not set(artifacts).issubset(_CHART_ARTIFACT_NAMES | {"report"})
+        ):
+            raise WorkspaceIntegrityError("analysis metadata artifacts 包含未声明字段")
+        report = self._require_exact_metadata_fields(
+            artifacts["report"], _REPORT_ARTIFACT_FIELDS, "analysis metadata report"
+        )
+        if report["generated"] is not True:
+            raise WorkspaceIntegrityError("analysis metadata report 必须已生成")
+        self._safe_relative_path(report["path"])
+        for name in _CHART_ARTIFACT_NAMES & set(artifacts):
+            item = artifacts[name]
+            if not isinstance(item, dict) or not set(item).issubset(
+                _CHART_ARTIFACT_FIELDS
+            ):
+                raise WorkspaceIntegrityError("analysis metadata chart 包含未声明字段")
+            if item.get("generated") is True:
+                if set(item) != {"path", "generated", "status", "sha256"}:
+                    raise WorkspaceIntegrityError("analysis metadata chart 无效")
+                self._safe_relative_path(item["path"])
+                if not isinstance(item["sha256"], str) or not _SHA256_RE.fullmatch(
+                    item["sha256"]
+                ):
+                    raise WorkspaceIntegrityError("analysis metadata chart hash 无效")
+            elif item.get("generated") is False:
+                if set(item) != {"path", "generated", "status", "note"}:
+                    raise WorkspaceIntegrityError("analysis metadata chart 无效")
+                if item["path"] is not None:
+                    raise WorkspaceIntegrityError("analysis metadata chart path 无效")
+                self._safe_metadata_text(item["note"], "analysis metadata chart note")
+            else:
+                raise WorkspaceIntegrityError("analysis metadata chart generated 无效")
+            if item.get("status") not in VALID_COMPLETENESS:
+                raise WorkspaceIntegrityError("analysis metadata chart status 无效")
+
     def _manifest_from_controlled_metadata(
         self,
         task: TaskRecord,
@@ -1262,9 +1532,6 @@ class DesktopWorkspace:
     ) -> dict[str, object]:
         if not isinstance(raw_manifest, dict) or not isinstance(metadata, dict):
             raise WorkspaceIntegrityError("受控 manifest 元数据无效")
-        if "diagnostics" in metadata:
-            raise WorkspaceIntegrityError("analysis metadata 不得包含 diagnostics")
-
         repository = metadata.get("repository")
         if (
             not isinstance(repository, str)
@@ -1385,7 +1652,7 @@ class DesktopWorkspace:
             "raw_hashes": raw_hashes,
             "analyzer_version": analyzer_version,
             "raw_manifest_schema_version": raw_schema,
-            "app_version": ANALYZER_VERSION,
+            "app_version": DESKTOP_APP_VERSION,
             "actual_budget": actual_budget,
             "triggered_limits": triggered_limits,
         }
@@ -1395,6 +1662,13 @@ class DesktopWorkspace:
         result: ReportResult,
         metadata: dict[str, Any],
         selection: dict[str, Any],
+        raw_manifest: dict[str, Any],
+        *,
+        staging_fd: int,
+        selection_relative: str,
+        raw_manifest_relative: str,
+        processed_under_root: str,
+        report_under_root: str,
     ) -> None:
         """Treat the worker result as a receipt that must match verified evidence."""
 
@@ -1421,6 +1695,7 @@ class DesktopWorkspace:
         if not isinstance(datasets, dict):
             raise WorkspaceIntegrityError("analysis metadata datasets 无效")
         expected_datasets: list[DatasetSummary] = []
+        statuses: set[str] = set()
         for name, quality in datasets.items():
             self._safe_key(name, "dataset")
             if not isinstance(quality, dict):
@@ -1429,8 +1704,81 @@ class DesktopWorkspace:
             if completeness not in VALID_COMPLETENESS:
                 raise WorkspaceIntegrityError("analysis metadata dataset 状态无效")
             expected_datasets.append(DatasetSummary(name, completeness))
+            statuses.add(completeness)
+        expected_status = "complete" if statuses == {"complete"} else "partial"
+        if status != expected_status:
+            raise WorkspaceIntegrityError(
+                "analysis metadata status 与数据集完整性归约不一致"
+            )
         if result.datasets != tuple(expected_datasets):
             raise WorkspaceIntegrityError("ReportResult datasets 与分析元数据不一致")
+
+        if selection.get(
+            "selection_schema_version"
+        ) != EXPECTED_SELECTION_SCHEMA_VERSION or set(selection) != {
+            "selection_schema_version",
+            "selected_at",
+            "data_source",
+            "manifest",
+        }:
+            raise WorkspaceIntegrityError("selection 结构无效")
+        self._format_time(
+            selection.get("selected_at"),
+            "selection selected_at",
+            require_canonical=True,
+        )
+        selection_manifest = self._safe_relative_path(selection.get("manifest"))
+        analysis_input = metadata["input"]
+        if analysis_input["manifest"] != selection_manifest:
+            raise WorkspaceIntegrityError("analysis metadata input manifest 不一致")
+        if (
+            self._sha256_relative_file_fd(staging_fd, selection_relative)
+            != analysis_input["selection_sha256"]
+            or self._sha256_relative_file_fd(staging_fd, raw_manifest_relative)
+            != analysis_input["manifest_sha256"]
+        ):
+            raise WorkspaceIntegrityError("analysis metadata input 哈希不一致")
+        raw_snapshot_id = self._validate_id(
+            raw_manifest.get("snapshot_id"), "raw manifest snapshot ID"
+        )
+        if raw_snapshot_id != metadata["snapshot_id"]:
+            raise WorkspaceIntegrityError(
+                "analysis metadata snapshot 与原始 manifest 不一致"
+            )
+
+        processed_path = PurePosixPath(processed_under_root)
+        if (
+            len(processed_path.parts) < 2
+            or processed_path.parts[-1] != metadata["analysis_id"]
+            or processed_path.parts[-2] != metadata["snapshot_id"]
+        ):
+            raise WorkspaceIntegrityError("processed result 与分析元数据不一致")
+        report_path = self._safe_relative_path(metadata["artifacts"]["report"]["path"])
+        expected_report = (processed_path / report_path).as_posix()
+        if report_under_root != expected_report:
+            raise WorkspaceIntegrityError("ReportResult report 路径与分析产物不一致")
+
+        def verify_processed_file(path: Any, expected_hash: Any, label: str) -> None:
+            relative = (PurePosixPath("processed") / processed_path / path).as_posix()
+            if self._sha256_relative_file_fd(staging_fd, relative) != expected_hash:
+                raise WorkspaceIntegrityError(f"analysis metadata {label} 哈希不一致")
+
+        for item in metadata["csv_files"].values():
+            verify_processed_file(item["path"], item["sha256"], "CSV")
+        verify_processed_file(
+            metadata["metrics"]["path"], metadata["metrics"]["sha256"], "metrics"
+        )
+        for name in _CHART_ARTIFACT_NAMES & set(metadata["artifacts"]):
+            artifact = metadata["artifacts"][name]
+            if artifact["generated"]:
+                relative = (
+                    PurePosixPath("output") / processed_path / artifact["path"]
+                ).as_posix()
+                if (
+                    self._sha256_relative_file_fd(staging_fd, relative)
+                    != artifact["sha256"]
+                ):
+                    raise WorkspaceIntegrityError("analysis metadata chart 哈希不一致")
 
     @classmethod
     def _raw_manifest_hashes(cls, raw_manifest: dict[str, Any]) -> dict[str, list[str]]:
@@ -1501,65 +1849,6 @@ class DesktopWorkspace:
             raise WorkspaceIntegrityError("无法读取 staging 条目") from error
         finally:
             _close_descriptor_quietly(directory_fd)
-
-    @classmethod
-    def _remove_tree_entry_at(
-        cls,
-        parent_fd: int,
-        name: str,
-        *,
-        expected_identity: tuple[int, int],
-    ) -> None:
-        try:
-            details = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-        except OSError as error:
-            raise WorkspaceIntegrityError("受控 staging 条目不可用") from error
-        if _identity(details) != expected_identity:
-            raise WorkspaceIntegrityError("受控 staging 条目已变化")
-        if stat.S_ISLNK(details.st_mode):
-            raise WorkspaceIntegrityError("受控 staging 不得是符号链接")
-        if not stat.S_ISDIR(details.st_mode):
-            try:
-                os.unlink(name, dir_fd=parent_fd)
-            except OSError as error:
-                raise WorkspaceIntegrityError("无法安全删除 staging 文件") from error
-            return
-
-        directory_fd = cls._open_directory_at(parent_fd, name, "task staging")
-        try:
-            cls._require_entry_matches_fd(parent_fd, name, directory_fd, "task staging")
-            if _identity(os.fstat(directory_fd)) != expected_identity:
-                raise WorkspaceIntegrityError("受控 staging 条目已变化")
-            for child_name in sorted(os.listdir(directory_fd)):
-                try:
-                    child = os.stat(
-                        child_name,
-                        dir_fd=directory_fd,
-                        follow_symlinks=False,
-                    )
-                except OSError as error:
-                    raise WorkspaceIntegrityError("无法读取 staging 条目") from error
-                cls._remove_tree_entry_at(
-                    directory_fd,
-                    child_name,
-                    expected_identity=_identity(child),
-                )
-            cls._require_entry_matches_fd(parent_fd, name, directory_fd, "task staging")
-        finally:
-            os.close(directory_fd)
-        try:
-            current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-            if (
-                stat.S_ISLNK(current.st_mode)
-                or not stat.S_ISDIR(current.st_mode)
-                or _identity(current) != expected_identity
-            ):
-                raise WorkspaceIntegrityError("受控 staging 条目已变化")
-            os.rmdir(name, dir_fd=parent_fd)
-        except WorkspaceIntegrityError:
-            raise
-        except OSError as error:
-            raise WorkspaceIntegrityError("无法安全删除 task staging") from error
 
     @staticmethod
     def _validate_id(value: Any, label: str) -> str:
