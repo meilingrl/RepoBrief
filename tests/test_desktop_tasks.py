@@ -5,6 +5,7 @@ from inspect import signature
 from multiprocessing import Event, get_context
 from pathlib import Path
 from threading import Event as ThreadEvent
+from threading import Thread
 from time import monotonic, sleep
 
 import pytest
@@ -572,11 +573,50 @@ class ServiceWorker:
 
 
 class ServiceCredentials:
+    def __init__(self, token: str | None = None) -> None:
+        self.token = token
+        self.token_configured_calls = 0
+
     def github_token(self) -> str | None:
-        return None
+        return self.token
 
     def token_configured(self) -> bool:
-        return False
+        self.token_configured_calls += 1
+        return self.token is not None
+
+
+class RecordingPreflightObserver:
+    def __init__(self) -> None:
+        self.records: list[object] = []
+
+    def __call__(self, preflight: object) -> None:
+        self.records.append(preflight)
+
+
+class FailingPublishWorkspace(ServiceWorkspace):
+    def publish_snapshot(
+        self, task_id: str, staging_dir: Path, manifest: dict[str, object]
+    ) -> SnapshotRecord:
+        self.published.append(task_id)
+        raise RuntimeError("publish failed")
+
+
+class RetryableDiscardWorkspace(ServiceWorkspace):
+    def __init__(self, root: Path) -> None:
+        super().__init__(root)
+        self.discard_attempts = 0
+
+    def discard_staging(self, task_id: str) -> None:
+        self.discard_attempts += 1
+        self.discarded.append(task_id)
+        if self.discard_attempts == 1:
+            raise OSError("temporary cleanup failure")
+
+
+class RacingStore(SqliteTaskStore):
+    def create_task(self, record: TaskRecord) -> TaskRecord:
+        super().create_task(record)
+        raise RuntimeError("another task store won the active slot")
 
 
 def service_request(repository: str = "example/project") -> TaskRequest:
@@ -611,16 +651,27 @@ def service_result(workspace: ServiceWorkspace, task_id: str) -> WorkerOutcome:
 
 def make_service(
     tmp_path: Path,
+    *,
+    workspace: ServiceWorkspace | None = None,
+    store: SqliteTaskStore | None = None,
+    credentials: ServiceCredentials | None = None,
+    preflight_observer: object | None = None,
+    network_probe: object | None = None,
+    rate_limit_probe: object | None = None,
 ) -> tuple[TaskService, SqliteTaskStore, ServiceWorker, ServiceWorkspace]:
-    store = SqliteTaskStore(tmp_path / "index.sqlite3")
+    store = store or SqliteTaskStore(tmp_path / "index.sqlite3")
     worker = ServiceWorker()
-    workspace = ServiceWorkspace(tmp_path / "workspace")
+    workspace = workspace or ServiceWorkspace(tmp_path / "workspace")
+    credentials = credentials or ServiceCredentials()
     service = TaskService(
         store=store,
         workspace=workspace,
         worker=worker,
-        credentials=ServiceCredentials(),
+        credentials=credentials,
         free_space=lambda: 123456,
+        preflight_observer=preflight_observer,
+        network_probe=network_probe,
+        rate_limit_probe=rate_limit_probe,
         now=lambda: datetime(2026, 9, 8, tzinfo=timezone.utc),
     )
     return service, store, worker, workspace
@@ -639,6 +690,127 @@ def test_task_service_rejects_second_active_task_and_records_preflight(
     assert first.preflight.free_bytes == 123456
     assert first.preflight.recommended_max_pages == 100
     assert first.state == "running"
+
+
+def test_task_service_records_injected_preflight_observations_without_token(
+    tmp_path: Path,
+) -> None:
+    credentials = ServiceCredentials("ghp_secret-token")
+    observer = RecordingPreflightObserver()
+    service, _, _, _ = make_service(
+        tmp_path,
+        credentials=credentials,
+        preflight_observer=observer,
+        network_probe=lambda: "online",
+        rate_limit_probe=lambda: "remaining:4999",
+    )
+
+    record = service.submit(service_request())
+
+    assert record.preflight.free_bytes == 123456
+    assert record.preflight.network_status == "online"
+    assert record.preflight.rate_limit_status == "remaining:4999"
+    assert observer.records == [record.preflight]
+    assert credentials.token_configured_calls == 1
+    assert "ghp_secret-token" not in repr(record)
+
+
+def test_task_service_preserves_staging_when_snapshot_publish_fails(
+    tmp_path: Path,
+) -> None:
+    workspace = FailingPublishWorkspace(tmp_path / "workspace")
+    service, _, worker, _ = make_service(tmp_path, workspace=workspace)
+    record = service.submit(service_request())
+
+    worker.emit(record.id, service_result(workspace, record.id))
+
+    assert service.get(record.id).state == "failed"
+    assert workspace.published == [record.id]
+    assert workspace.discarded == []
+
+
+def test_task_service_retries_cleanup_for_a_duplicate_terminal_outcome(
+    tmp_path: Path,
+) -> None:
+    workspace = RetryableDiscardWorkspace(tmp_path / "workspace")
+    service, _, worker, _ = make_service(tmp_path, workspace=workspace)
+    record = service.submit(service_request())
+
+    worker.emit(record.id, WorkerOutcome("failed"))
+    worker.emit(record.id, WorkerOutcome("failed"))
+
+    assert workspace.discard_attempts == 2
+    assert workspace.discarded == [record.id, record.id]
+
+
+def test_task_service_cleans_staging_for_a_late_success_outcome(
+    tmp_path: Path,
+) -> None:
+    service, _, worker, workspace = make_service(tmp_path)
+    record = service.submit(service_request())
+    outcome = service_result(workspace, record.id)
+
+    worker.emit(record.id, outcome)
+    worker.emit(record.id, outcome)
+
+    assert service.get(record.id).state == "completed"
+    assert workspace.discarded == [record.id]
+
+
+def test_task_service_honors_cancellation_requested_before_publish_commit(
+    tmp_path: Path,
+) -> None:
+    service, _, worker, workspace = make_service(tmp_path)
+    record = service.submit(service_request())
+    outcome = service_result(workspace, record.id)
+    commit_check_entered = ThreadEvent()
+    allow_commit_check = ThreadEvent()
+    original_check = service._is_cancel_requested
+
+    def paused_check(task_id: str) -> bool:
+        commit_check_entered.set()
+        allow_commit_check.wait(timeout=5)
+        return original_check(task_id)
+
+    service._is_cancel_requested = paused_check  # type: ignore[method-assign]
+    publish_thread = ThreadEvent()
+
+    def publish() -> None:
+        worker.emit(record.id, outcome)
+        publish_thread.set()
+
+    publisher = Thread(target=publish)
+    publisher.start()
+    assert commit_check_entered.wait(timeout=5)
+
+    cancel_thread = Thread(target=lambda: service.cancel(record.id))
+    cancel_thread.start()
+    deadline = monotonic() + 5
+    while monotonic() < deadline:
+        with service._cancellation_lock:
+            if record.id in service._cancel_requested:
+                break
+        sleep(0.01)
+    else:
+        pytest.fail("cancellation request was not registered before commit check")
+    allow_commit_check.set()
+
+    publisher.join(timeout=5)
+    cancel_thread.join(timeout=5)
+
+    assert publish_thread.is_set()
+    assert service.get(record.id).state == "cancelled"
+    assert workspace.published == []
+
+
+def test_task_service_maps_cross_store_active_slot_race_to_active_task_error(
+    tmp_path: Path,
+) -> None:
+    store = RacingStore(tmp_path / "index.sqlite3")
+    service, _, _, _ = make_service(tmp_path, store=store)
+
+    with pytest.raises(ActiveTaskError):
+        service.submit(service_request())
 
 
 def test_task_service_publishes_completed_outcome_and_replays_events(
@@ -686,7 +858,7 @@ def test_task_service_cancellation_cannot_publish_late_success(
     assert service.get(task.id).state == "cancelled"
     assert service.get(task.id).snapshot_id is None
     assert workspace.published == []
-    assert workspace.discarded == [task.id]
+    assert workspace.discarded == [task.id, task.id]
     assert worker.cancelled == [task.id]
 
 
