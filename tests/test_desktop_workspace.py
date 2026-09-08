@@ -145,6 +145,7 @@ def controlled_report_result(
     request = workspace.report_request_for(task)
     raw_root = staging / "raw"
     raw_manifest = raw_root / "snapshot" / "manifest.json"
+    raw_page = raw_manifest.with_name("commits.json")
     selection = raw_root / "selection.json"
     processed = request.processed_dir / "snapshot" / "run-1"
     report = request.output_dir / "snapshot" / "run-1" / "report.md"
@@ -152,6 +153,7 @@ def controlled_report_result(
     raw_manifest.parent.mkdir(parents=True)
     processed.mkdir(parents=True)
     report.parent.mkdir(parents=True)
+    raw_page.write_text('[{"sha":"trusted"}]\n', encoding="utf-8")
     raw_manifest.write_text(
         json.dumps(
             {
@@ -167,7 +169,7 @@ def controlled_report_result(
                 "datasets": {
                     "commits": {
                         "completeness": "complete",
-                        "files": [{"sha256": "a" * 64}],
+                        "files": [{"path": "commits.json", "sha256": sha256(raw_page)}],
                     }
                 },
                 "url": "https://api.github.com/repos/owner/repo",
@@ -202,7 +204,7 @@ def controlled_report_result(
                 "collected_at": "2026-01-01T00:00:00Z",
                 "analyzer_version": "0.1.0",
                 "raw_manifest_schema_version": 1,
-                "raw_hashes": {"commits": ["a" * 64]},
+                "raw_hashes": {"commits": [sha256(raw_page)]},
                 "actual_budget": {"max_pages": 37},
                 "triggered_limits": [],
                 "input": {
@@ -307,11 +309,14 @@ def test_manifest_for_derives_only_controlled_metadata_and_relative_evidence(
     assert manifest["requested_to_exclusive"] == "2026-01-01T00:00:00Z"
     assert manifest["collected_at"] == "2026-01-01T00:00:00Z"
     assert manifest["dataset_completeness"] == {"commits": "complete"}
-    assert manifest["raw_hashes"] == {"commits": ["a" * 64]}
+    assert manifest["raw_hashes"] == {
+        "commits": [sha256(staging / "raw" / "snapshot" / "commits.json")]
+    }
     assert manifest["actual_budget"] == {"max_pages": 37}
     assert manifest["app_version"] == "0.1.0-preview.1"
     assert {item["path"] for item in manifest["files"]} == {
         "raw/selection.json",
+        "raw/snapshot/commits.json",
         "raw/snapshot/manifest.json",
         "processed/snapshot/run-1/analysis-metadata.json",
         "processed/snapshot/run-1/metrics.json",
@@ -383,6 +388,52 @@ def test_manifest_for_rejects_sensitive_analysis_diagnostics_before_publish_or_e
 
     assert metadata_path.exists()
     assert staging.exists()
+    assert list(workspace.snapshots_root.iterdir()) == []
+    assert list(workspace.exports_root.iterdir()) == []
+
+
+def test_manifest_for_rejects_raw_page_changed_after_analysis(
+    tmp_path: Path,
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    task = desktop_task()
+    staging, result = controlled_report_result(workspace, task)
+    raw_page = staging / "raw" / "snapshot" / "commits.json"
+    raw_page.write_text('[{"sha":"tampered"}]\n', encoding="utf-8")
+
+    with pytest.raises(WorkspaceIntegrityError, match="raw manifest|原始|哈希"):
+        workspace.manifest_for(task, result, staging)
+
+    assert raw_page.read_text(encoding="utf-8") == '[{"sha":"tampered"}]\n'
+    assert list(workspace.snapshots_root.iterdir()) == []
+    assert list(workspace.exports_root.iterdir()) == []
+
+
+@pytest.mark.parametrize("location", ["limitation_note", "chart_note"])
+def test_manifest_for_rejects_sensitive_free_text_metadata(
+    tmp_path: Path, location: str
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    task = desktop_task()
+    staging, result = controlled_report_result(workspace, task)
+    metadata_path = result.processed_dir / "analysis-metadata.json"
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    sensitive_text = "error at /Users/alice Authorization: Bearer secret"
+    if location == "limitation_note":
+        metadata["datasets"]["commits"]["limitation_notes"] = [sensitive_text]
+    else:
+        metadata["artifacts"]["commits_by_month"] = {
+            "generated": False,
+            "note": sensitive_text,
+            "path": None,
+            "status": "unavailable",
+        }
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+    with pytest.raises(WorkspaceIntegrityError, match="不安全|metadata"):
+        workspace.manifest_for(task, result, staging)
+
+    assert sensitive_text in metadata_path.read_text(encoding="utf-8")
     assert list(workspace.snapshots_root.iterdir()) == []
     assert list(workspace.exports_root.iterdir()) == []
 
@@ -600,6 +651,36 @@ def test_discard_staging_does_not_delete_evidence_when_tree_changes_after_prefli
     assert (discarded[0] / "a-regular.txt").read_text(encoding="utf-8") == "preserve"
     assert (discarded[0] / "z-injected-symlink").is_symlink()
     assert outside.read_text(encoding="utf-8") == "outside"
+
+
+def test_discard_staging_commits_after_atomic_rename_despite_visible_trash_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    staging = workspace.task_staging("task-1")
+    evidence = staging / "raw" / "evidence.json"
+    evidence.parent.mkdir()
+    evidence.write_text("preserve", encoding="utf-8")
+    retained_trash = tmp_path / "retained-trash"
+    original_rename = workspace_module._rename_no_replace_at
+
+    def rename_then_replace_visible_trash(*args: Any, **kwargs: Any) -> None:
+        original_rename(*args, **kwargs)
+        os.replace(workspace.trash_root, retained_trash)
+        workspace.trash_root.mkdir()
+
+    monkeypatch.setattr(
+        workspace_module, "_rename_no_replace_at", rename_then_replace_visible_trash
+    )
+
+    workspace.discard_staging("task-1")
+
+    discarded = list(retained_trash.iterdir())
+    assert not staging.exists()
+    assert len(discarded) == 1
+    assert (discarded[0] / "raw" / "evidence.json").read_text(encoding="utf-8") == (
+        "preserve"
+    )
 
 
 def test_manifest_for_rejects_staging_replaced_after_preflight(

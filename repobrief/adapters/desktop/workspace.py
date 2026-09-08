@@ -40,6 +40,11 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
 _SAFE_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _WINDOWS_ABSOLUTE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_SENSITIVE_METADATA_TEXT_RE = re.compile(
+    r"\b(?:authorization|bearer|token|secret|password|api[ _-]?key|cookie|"
+    r"session|machine|device|hostname|serial)\b",
+    re.IGNORECASE,
+)
 _DESKTOP_MANIFEST_FIELDS = frozenset(
     {
         "desktop_manifest_version",
@@ -627,6 +632,9 @@ class DesktopWorkspace:
                     raw_manifest = self._read_json_relative_fd(
                         staging_fd, raw_manifest_relative, "raw manifest"
                     )
+                    self._verify_raw_manifest_files(
+                        staging_fd, raw_manifest_relative, raw_manifest
+                    )
                     metadata = self._read_json_relative_fd(
                         staging_fd, metadata_relative, "analysis metadata"
                     )
@@ -753,8 +761,6 @@ class DesktopWorkspace:
                     )
                 finally:
                     _close_descriptor_quietly(staging_fd)
-                self._require_same_managed_root_fd("staging", staging_parent_fd)
-                self._require_same_managed_root_fd("trash", trash_fd)
         except WorkspaceIntegrityError:
             raise
         except OSError as error:
@@ -1801,6 +1807,40 @@ class DesktopWorkspace:
             ]
         return hashes_by_dataset
 
+    def _verify_raw_manifest_files(
+        self,
+        staging_fd: int,
+        raw_manifest_relative: str,
+        raw_manifest: dict[str, Any],
+    ) -> None:
+        """Verify every raw page against its manifest before publication."""
+
+        datasets = raw_manifest.get("datasets")
+        if not isinstance(datasets, dict):
+            raise WorkspaceIntegrityError("raw manifest datasets 无效")
+        manifest_directory = PurePosixPath(raw_manifest_relative).parent
+        for dataset_name, dataset in datasets.items():
+            self._safe_key(dataset_name, "raw manifest dataset")
+            if not isinstance(dataset, dict) or not isinstance(
+                dataset.get("files"), list
+            ):
+                raise WorkspaceIntegrityError("raw manifest dataset files 无效")
+            for entry in dataset["files"]:
+                if not isinstance(entry, dict):
+                    raise WorkspaceIntegrityError("raw manifest 文件条目无效")
+                relative = self._safe_relative_path(entry.get("path"))
+                expected_hash = entry.get("sha256")
+                if not isinstance(expected_hash, str) or not _SHA256_RE.fullmatch(
+                    expected_hash
+                ):
+                    raise WorkspaceIntegrityError("raw manifest 文件哈希无效")
+                raw_file_relative = (manifest_directory / relative).as_posix()
+                if (
+                    self._sha256_relative_file_fd(staging_fd, raw_file_relative)
+                    != expected_hash
+                ):
+                    raise WorkspaceIntegrityError("raw manifest 文件哈希不匹配")
+
     @classmethod
     def _preflight_removable_tree_at(
         cls,
@@ -2593,9 +2633,11 @@ class DesktopWorkspace:
             raise WorkspaceIntegrityError(f"{label} 无效")
         if (
             cls._contains_control(value)
-            or value.startswith(("/", "\\"))
+            or "/" in value
+            or "\\" in value
             or _WINDOWS_ABSOLUTE_RE.match(value)
             or "://" in value
+            or _SENSITIVE_METADATA_TEXT_RE.search(value)
         ):
             raise WorkspaceIntegrityError(f"{label} 包含不安全文本")
         return value
