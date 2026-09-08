@@ -54,7 +54,7 @@ _IPV4_ADDRESS_RE = re.compile(
     r"(?<!\d)(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}"
     r"(?:25[0-5]|2[0-4]\d|1?\d?\d)(?!\d)"
 )
-_LONG_NUMERIC_IDENTIFIER_RE = re.compile(r"(?<![\d ])(?:\d ?){10,}(?![\d ])")
+_NUMERIC_IDENTIFIER_CANDIDATE_RE = re.compile(r"(?<!\d)[\d ，。；、（）]+(?!\d)")
 _SAFE_METADATA_TEXT_RE = re.compile(
     r"(?:[\u4e00-\u9fff0-9 ，。；、（）]+|Commit|Release|Issue|GitHub|API|HTTP|"
     r"returned|Not|Found|Repository|is|empty|JSON|repository|latest_commit|"
@@ -2714,7 +2714,7 @@ class DesktopWorkspace:
             or _SENSITIVE_METADATA_TEXT_RE.search(value)
             or _OPAQUE_CREDENTIAL_RE.search(value)
             or _IPV4_ADDRESS_RE.search(value)
-            or _LONG_NUMERIC_IDENTIFIER_RE.search(value)
+            or cls._contains_long_numeric_identifier(value)
         ):
             raise WorkspaceIntegrityError(f"{label} 包含不安全文本")
         return value
@@ -2752,6 +2752,14 @@ class DesktopWorkspace:
     @staticmethod
     def _contains_control(value: str) -> bool:
         return any(ord(character) < 32 or ord(character) == 127 for character in value)
+
+    @staticmethod
+    def _contains_long_numeric_identifier(value: str) -> bool:
+        return any(
+            sum(character.isascii() and character.isdigit() for character in candidate)
+            >= 10
+            for candidate in _NUMERIC_IDENTIFIER_CANDIDATE_RE.findall(value)
+        )
 
     @classmethod
     def _ensure_finite_json_values(cls, value: Any) -> None:

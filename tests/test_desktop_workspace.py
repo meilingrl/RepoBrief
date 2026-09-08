@@ -574,7 +574,8 @@ def test_manifest_for_rejects_opaque_credential_in_free_text_metadata(
     with pytest.raises(WorkspaceIntegrityError, match="不安全|metadata"):
         workspace.manifest_for(task, result, staging)
 
-    assert sensitive_text in metadata_path.read_text(encoding="utf-8")
+    persisted = json.loads(metadata_path.read_text(encoding="utf-8"))
+    assert persisted["datasets"]["commits"]["limitation_notes"] == [sensitive_text]
     assert list(workspace.snapshots_root.iterdir()) == []
 
 
@@ -587,6 +588,8 @@ def test_manifest_for_rejects_opaque_credential_in_free_text_metadata(
         "GitHub API returned HTTP 500 203.0.113.1",
         "123456789012345",
         "4111 1111 1111 1111",
+        "4111  1111  1111  1111",
+        "4111，1111，1111，1111",
         "123 456 7890",
         "12345 67890",
     ],
@@ -605,7 +608,8 @@ def test_manifest_for_rejects_personal_or_machine_free_text_metadata(
     with pytest.raises(WorkspaceIntegrityError, match="不安全|metadata"):
         workspace.manifest_for(task, result, staging)
 
-    assert sensitive_text in metadata_path.read_text(encoding="utf-8")
+    persisted = json.loads(metadata_path.read_text(encoding="utf-8"))
+    assert persisted["datasets"]["commits"]["limitation_notes"] == [sensitive_text]
     assert list(workspace.snapshots_root.iterdir()) == []
 
 
