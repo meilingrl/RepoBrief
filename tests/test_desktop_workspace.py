@@ -713,6 +713,49 @@ def test_manifest_for_rejects_status_that_disagrees_with_dataset_reduction(
     assert list(workspace.snapshots_root.iterdir()) == []
 
 
+def test_manifest_for_rejects_boolean_raw_manifest_schema_version(
+    tmp_path: Path,
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    task = desktop_task()
+    staging, result = controlled_report_result(workspace, task)
+    raw_manifest_path = staging / "raw" / "snapshot" / "manifest.json"
+    metadata_path = result.processed_dir / "analysis-metadata.json"
+    raw_manifest = json.loads(raw_manifest_path.read_text(encoding="utf-8"))
+    raw_manifest["manifest_schema_version"] = True
+    raw_manifest_path.write_text(json.dumps(raw_manifest), encoding="utf-8")
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    metadata["input"]["manifest_sha256"] = sha256(raw_manifest_path)
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+    with pytest.raises(WorkspaceIntegrityError, match="schema|raw manifest"):
+        workspace.manifest_for(task, result, staging)
+
+    assert list(workspace.snapshots_root.iterdir()) == []
+
+
+def test_manifest_for_rejects_raw_and_analysis_dataset_set_mismatch(
+    tmp_path: Path,
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    task = desktop_task()
+    staging, result = controlled_report_result(workspace, task)
+    raw_manifest_path = staging / "raw" / "snapshot" / "manifest.json"
+    metadata_path = result.processed_dir / "analysis-metadata.json"
+    raw_manifest = json.loads(raw_manifest_path.read_text(encoding="utf-8"))
+    raw_manifest["datasets"]["releases"] = {"files": []}
+    raw_manifest_path.write_text(json.dumps(raw_manifest), encoding="utf-8")
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    metadata["input"]["manifest_sha256"] = sha256(raw_manifest_path)
+    metadata["raw_hashes"]["releases"] = []
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+    with pytest.raises(WorkspaceIntegrityError, match="dataset|数据集"):
+        workspace.manifest_for(task, result, staging)
+
+    assert list(workspace.snapshots_root.iterdir()) == []
+
+
 @pytest.mark.parametrize(
     "path_name", ["report_path", "processed_dir", "selection_path"]
 )

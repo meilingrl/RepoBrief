@@ -1675,8 +1675,10 @@ class DesktopWorkspace:
             "raw manifest collected_at",
             require_canonical=True,
         )
+        raw_manifest_schema = raw_manifest.get("manifest_schema_version")
         if (
-            raw_manifest.get("manifest_schema_version") != raw_schema
+            isinstance(raw_manifest_schema, bool)
+            or raw_manifest_schema != raw_schema
             or raw_repository != repository
             or raw_branch != branch
             or raw_from != requested_from
@@ -1696,6 +1698,8 @@ class DesktopWorkspace:
         raw_datasets = raw_manifest.get("datasets")
         if not isinstance(raw_datasets, dict):
             raise WorkspaceIntegrityError("raw manifest datasets 无效")
+        if set(raw_datasets) != set(datasets):
+            raise WorkspaceIntegrityError("raw manifest 与分析 metadata 数据集不一致")
         raw_limits = [
             {"dataset": name, "name": "max_pages"}
             for name, dataset in raw_datasets.items()
