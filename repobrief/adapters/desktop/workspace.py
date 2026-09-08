@@ -54,6 +54,7 @@ _IPV4_ADDRESS_RE = re.compile(
     r"(?<!\d)(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}"
     r"(?:25[0-5]|2[0-4]\d|1?\d?\d)(?!\d)"
 )
+_LONG_NUMERIC_IDENTIFIER_RE = re.compile(r"(?<!\d)\d{10,}(?!\d)")
 _SAFE_METADATA_TEXT_RE = re.compile(
     r"(?:[\u4e00-\u9fff0-9 ，。；、（）]+|Commit|Release|Issue|GitHub|API|HTTP|"
     r"returned|Not|Found|Repository|is|empty|JSON|repository|latest_commit|"
@@ -2713,6 +2714,7 @@ class DesktopWorkspace:
             or _SENSITIVE_METADATA_TEXT_RE.search(value)
             or _OPAQUE_CREDENTIAL_RE.search(value)
             or _IPV4_ADDRESS_RE.search(value)
+            or _LONG_NUMERIC_IDENTIFIER_RE.search(value)
         ):
             raise WorkspaceIntegrityError(f"{label} 包含不安全文本")
         return value
