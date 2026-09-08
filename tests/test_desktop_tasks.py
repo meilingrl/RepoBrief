@@ -25,6 +25,7 @@ from repobrief.application.desktop.ports import (
     TaskStore,
     WorkerOutcome,
 )
+from repobrief.application.desktop.tasks import ActiveTaskError, TaskService
 from repobrief.application.models import DatasetSummary, ReportRequest, ReportResult
 from repobrief.application.report import ReportCancelled, ReportService
 
@@ -510,3 +511,208 @@ def test_report_service_cancels_between_collection_and_analysis(tmp_path: Path) 
 
     assert [event.phase for event in events] == ["collecting", "collected"]
     assert backend.calls == ["collect"]
+
+
+class ServiceWorkspace:
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.discarded: list[str] = []
+        self.published: list[str] = []
+
+    def task_staging(self, task_id: str) -> Path:
+        staging = self.root / "staging" / task_id
+        staging.mkdir(parents=True, exist_ok=True)
+        return staging
+
+    def report_request_for(self, task: TaskRecord) -> ReportRequest:
+        staging = self.task_staging(task.id)
+        return ReportRequest(
+            repository=task.request.repository,
+            requested_from=task.request.requested_from,
+            requested_to_exclusive=task.request.requested_to_exclusive,
+            data_dir=staging / "raw",
+            processed_dir=staging / "processed",
+            output_dir=staging / "output",
+            branch=task.request.branch,
+            max_pages=task.request.max_pages,
+        )
+
+    def manifest_for(
+        self, task: TaskRecord, result: ReportResult, staging_dir: Path
+    ) -> dict[str, object]:
+        return {"task_id": task.id, "files": []}
+
+    def publish_snapshot(
+        self, task_id: str, staging_dir: Path, manifest: dict[str, object]
+    ) -> SnapshotRecord:
+        self.published.append(task_id)
+        return SnapshotRecord(
+            task_id=task_id,
+            verified=True,
+            created_at=datetime.now(timezone.utc),
+        )
+
+    def discard_staging(self, task_id: str) -> None:
+        self.discarded.append(task_id)
+
+
+class ServiceWorker:
+    def __init__(self) -> None:
+        self.callbacks: dict[str, object] = {}
+        self.cancelled: list[str] = []
+
+    def start(self, task: TaskRecord, callback: object) -> None:
+        self.callbacks[task.id] = callback
+
+    def cancel(self, task_id: str) -> None:
+        self.cancelled.append(task_id)
+
+    def emit(self, task_id: str, message: ProgressEvent | WorkerOutcome) -> None:
+        self.callbacks[task_id](message)  # type: ignore[operator]
+
+
+class ServiceCredentials:
+    def github_token(self) -> str | None:
+        return None
+
+    def token_configured(self) -> bool:
+        return False
+
+
+def service_request(repository: str = "example/project") -> TaskRequest:
+    return TaskRequest.from_input(
+        repository,
+        from_date="2025-01-01",
+        to_date="2025-12-31",
+    )
+
+
+def service_result(workspace: ServiceWorkspace, task_id: str) -> WorkerOutcome:
+    staging = workspace.task_staging(task_id)
+    report = staging / "output" / "report.md"
+    processed = staging / "processed"
+    selection = staging / "raw" / "selection.json"
+    result = ReportResult(
+        report_path=report,
+        processed_dir=processed,
+        selection_path=selection,
+        status="complete",
+        data_source="api",
+        collected_at="2026-01-01T00:00:00Z",
+        datasets=(DatasetSummary("commits", "complete"),),
+    )
+    return WorkerOutcome(
+        "completed",
+        result=result,
+        staging_dir=staging,
+        manifest={"task_id": task_id, "files": []},
+    )
+
+
+def make_service(
+    tmp_path: Path,
+) -> tuple[TaskService, SqliteTaskStore, ServiceWorker, ServiceWorkspace]:
+    store = SqliteTaskStore(tmp_path / "index.sqlite3")
+    worker = ServiceWorker()
+    workspace = ServiceWorkspace(tmp_path / "workspace")
+    service = TaskService(
+        store=store,
+        workspace=workspace,
+        worker=worker,
+        credentials=ServiceCredentials(),
+        free_space=lambda: 123456,
+        now=lambda: datetime(2026, 9, 8, tzinfo=timezone.utc),
+    )
+    return service, store, worker, workspace
+
+
+def test_task_service_rejects_second_active_task_and_records_preflight(
+    tmp_path: Path,
+) -> None:
+    service, _, _, _ = make_service(tmp_path)
+
+    first = service.submit(service_request())
+
+    with pytest.raises(ActiveTaskError):
+        service.submit(service_request("other/project"))
+
+    assert first.preflight.free_bytes == 123456
+    assert first.preflight.recommended_max_pages == 100
+    assert first.state == "running"
+
+
+def test_task_service_publishes_completed_outcome_and_replays_events(
+    tmp_path: Path,
+) -> None:
+    service, store, worker, workspace = make_service(tmp_path)
+    task = service.submit(service_request())
+
+    worker.emit(task.id, ProgressEvent("collecting", task.request.repository))
+    worker.emit(task.id, ProgressEvent("analyzing", task.request.repository))
+    worker.emit(task.id, service_result(workspace, task.id))
+
+    finished = service.get(task.id)
+    events = service.list_events(task.id, after_sequence=None)
+
+    assert finished.state == "completed"
+    assert finished.snapshot_id is not None
+    assert workspace.published == [task.id]
+    assert workspace.discarded == []
+    assert [event.phase for event in events] == [
+        "validating",
+        "running",
+        "collecting",
+        "analyzing",
+        "publishing",
+        "completed",
+    ]
+    assert (
+        service.list_events(task.id, after_sequence=events[2].cursor)[0].id
+        == events[3].id
+    )
+    assert store.list_snapshots(task.id)[0].id == finished.snapshot_id
+
+
+def test_task_service_cancellation_cannot_publish_late_success(
+    tmp_path: Path,
+) -> None:
+    service, _, worker, workspace = make_service(tmp_path)
+    task = service.submit(service_request())
+
+    cancelled = service.cancel(task.id)
+    worker.emit(task.id, service_result(workspace, task.id))
+
+    assert cancelled.state == "cancelled"
+    assert service.get(task.id).state == "cancelled"
+    assert service.get(task.id).snapshot_id is None
+    assert workspace.published == []
+    assert workspace.discarded == [task.id]
+    assert worker.cancelled == [task.id]
+
+
+def test_task_service_failure_discards_staging_and_keeps_terminal_fact(
+    tmp_path: Path,
+) -> None:
+    service, _, worker, workspace = make_service(tmp_path)
+    task = service.submit(service_request())
+
+    worker.emit(task.id, WorkerOutcome("failed"))
+
+    assert service.get(task.id).state == "failed"
+    assert service.get(task.id).snapshot_id is None
+    assert workspace.published == []
+    assert workspace.discarded == [task.id]
+
+
+def test_task_service_recover_startup_interrupts_and_discards_active_staging(
+    tmp_path: Path,
+) -> None:
+    service, store, _, workspace = make_service(tmp_path)
+    task = service.submit(service_request())
+
+    recovered = service.recover_startup()
+
+    assert recovered == [task.id]
+    assert store.get_task(task.id).state == "interrupted"
+    assert workspace.discarded == [task.id]
+    assert service.list_events(task.id)[-1].phase == "interrupted"
