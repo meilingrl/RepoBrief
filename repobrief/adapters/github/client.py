@@ -13,6 +13,7 @@ import requests
 from repobrief.adapters.github.config import (
     API_BASE_URL,
     COLLECTOR_VERSION,
+    EMPTY_REPOSITORY_TEXT,
     GITHUB_API_VERSION,
     MAX_RATE_LIMIT_WAIT,
     MAX_RETRIES,
@@ -42,16 +43,24 @@ def header_value(headers: dict[str, str], name: str) -> str | None:
     return headers.get(name.lower())
 
 
-def safe_error_message(response: Any) -> str:
-    """Extract a short GitHub error message without including request headers."""
+def _response_error_detail(response: Any) -> str:
+    """Read an error detail only for in-process response classification."""
 
     try:
         payload = response.json()
     except (ValueError, TypeError):
-        return f"GitHub API returned HTTP {response.status_code}"
+        return ""
     if isinstance(payload, dict) and isinstance(payload.get("message"), str):
-        return payload["message"][:300]
-    return f"GitHub API returned HTTP {response.status_code}"
+        return payload["message"]
+    return ""
+
+
+def safe_error_message(status_code: int, detail: str) -> str:
+    """Return a fixed external-error summary safe for persisted evidence."""
+
+    if EMPTY_REPOSITORY_TEXT in detail.lower():
+        return "Git Repository is empty"
+    return f"GitHub API returned HTTP {status_code}"
 
 
 def is_rate_limited(status_code: int, headers: dict[str, str], message: str) -> bool:
@@ -187,8 +196,9 @@ class GitHubClient:
                     "url": str(getattr(response, "url", url)),
                 }
 
-            message = safe_error_message(response)
-            rate_limited = is_rate_limited(status_code, saved_headers, message)
+            detail = _response_error_detail(response)
+            message = safe_error_message(status_code, detail)
+            rate_limited = is_rate_limited(status_code, saved_headers, detail)
             retryable = rate_limited or status_code == 429 or status_code >= 500
             if not retryable or attempt == MAX_RETRIES:
                 category = "rate_limited" if rate_limited else "http_error"

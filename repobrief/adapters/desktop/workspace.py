@@ -50,6 +50,10 @@ _OPAQUE_CREDENTIAL_RE = re.compile(
     r"eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|"
     r"[A-Za-z0-9_-]{32,})\b"
 )
+_IPV4_ADDRESS_RE = re.compile(
+    r"(?<!\d)(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}"
+    r"(?:25[0-5]|2[0-4]\d|1?\d?\d)(?!\d)"
+)
 _SAFE_METADATA_TEXT_RE = re.compile(
     r"(?:[\u4e00-\u9fff0-9 ，。；、（）]+|Commit|Release|Issue|GitHub|API|HTTP|"
     r"returned|Not|Found|Repository|is|empty|JSON|repository|latest_commit|"
@@ -2708,6 +2712,7 @@ class DesktopWorkspace:
             or "://" in value
             or _SENSITIVE_METADATA_TEXT_RE.search(value)
             or _OPAQUE_CREDENTIAL_RE.search(value)
+            or _IPV4_ADDRESS_RE.search(value)
         ):
             raise WorkspaceIntegrityError(f"{label} 包含不安全文本")
         return value
