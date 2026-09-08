@@ -50,6 +50,10 @@ _OPAQUE_CREDENTIAL_RE = re.compile(
     r"eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|"
     r"[A-Za-z0-9_-]{32,})\b"
 )
+_SAFE_METADATA_TEXT_RE = re.compile(
+    r"(?:[\u4e00-\u9fff0-9 ，。；、（）]+|Commit|Release|Issue|GitHub|API|"
+    r"sha|committer_date|open|closed|state|page|cap)+"
+)
 _DESKTOP_MANIFEST_FIELDS = frozenset(
     {
         "desktop_manifest_version",
@@ -702,6 +706,12 @@ class DesktopWorkspace:
                     ]
                     self._verify_raw_manifest_files(
                         staging_fd, raw_manifest_relative, raw_manifest
+                    )
+                    self._verify_analysis_input_hashes(
+                        staging_fd,
+                        metadata["input"],
+                        selection_relative,
+                        raw_manifest_relative,
                     )
                     self._validate_staging_evidence(
                         staging, manifest, root_fd=staging_fd
@@ -1745,13 +1755,12 @@ class DesktopWorkspace:
         analysis_input = metadata["input"]
         if analysis_input["manifest"] != selection_manifest:
             raise WorkspaceIntegrityError("analysis metadata input manifest 不一致")
-        if (
-            self._sha256_relative_file_fd(staging_fd, selection_relative)
-            != analysis_input["selection_sha256"]
-            or self._sha256_relative_file_fd(staging_fd, raw_manifest_relative)
-            != analysis_input["manifest_sha256"]
-        ):
-            raise WorkspaceIntegrityError("analysis metadata input 哈希不一致")
+        self._verify_analysis_input_hashes(
+            staging_fd,
+            analysis_input,
+            selection_relative,
+            raw_manifest_relative,
+        )
         raw_snapshot_id = self._validate_id(
             raw_manifest.get("snapshot_id"), "raw manifest snapshot ID"
         )
@@ -1848,6 +1857,23 @@ class DesktopWorkspace:
                     != expected_hash
                 ):
                     raise WorkspaceIntegrityError("raw manifest 文件哈希不匹配")
+
+    def _verify_analysis_input_hashes(
+        self,
+        staging_fd: int,
+        analysis_input: dict[str, Any],
+        selection_relative: str,
+        raw_manifest_relative: str,
+    ) -> None:
+        """Bind the original selection and raw manifest bytes to analysis metadata."""
+
+        if (
+            self._sha256_relative_file_fd(staging_fd, selection_relative)
+            != analysis_input["selection_sha256"]
+            or self._sha256_relative_file_fd(staging_fd, raw_manifest_relative)
+            != analysis_input["manifest_sha256"]
+        ):
+            raise WorkspaceIntegrityError("analysis metadata input 哈希不一致")
 
     @classmethod
     def _preflight_removable_tree_at(
@@ -2641,6 +2667,7 @@ class DesktopWorkspace:
             raise WorkspaceIntegrityError(f"{label} 无效")
         if (
             cls._contains_control(value)
+            or not _SAFE_METADATA_TEXT_RE.fullmatch(value)
             or "/" in value
             or "\\" in value
             or _WINDOWS_ABSOLUTE_RE.match(value)

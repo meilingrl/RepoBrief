@@ -436,6 +436,37 @@ def test_manifest_for_revalidates_raw_page_after_enumerating_staging(
     assert list(workspace.snapshots_root.iterdir()) == []
 
 
+@pytest.mark.parametrize("artifact", ["selection", "raw_manifest"])
+def test_manifest_for_revalidates_input_hashes_after_enumerating_staging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, artifact: str
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    task = desktop_task()
+    staging, result = controlled_report_result(workspace, task)
+    targets = {
+        "selection": staging / "raw" / "selection.json",
+        "raw_manifest": staging / "raw" / "snapshot" / "manifest.json",
+    }
+    original_inventory = workspace._inventory_tree_fd
+    mutated = False
+
+    def inventory_then_replace_input(*args: Any, **kwargs: Any):
+        nonlocal mutated
+        inventory = original_inventory(*args, **kwargs)
+        if not mutated:
+            targets[artifact].write_text('{"replaced":true}\n', encoding="utf-8")
+            mutated = True
+        return inventory
+
+    monkeypatch.setattr(workspace, "_inventory_tree_fd", inventory_then_replace_input)
+
+    with pytest.raises(WorkspaceIntegrityError, match="input|哈希"):
+        workspace.manifest_for(task, result, staging)
+
+    assert mutated is True
+    assert list(workspace.snapshots_root.iterdir()) == []
+
+
 @pytest.mark.parametrize("location", ["limitation_note", "chart_note"])
 def test_manifest_for_rejects_sensitive_free_text_metadata(
     tmp_path: Path, location: str
@@ -473,6 +504,28 @@ def test_manifest_for_rejects_sensitive_free_text_metadata(
     ],
 )
 def test_manifest_for_rejects_opaque_credential_in_free_text_metadata(
+    tmp_path: Path, sensitive_text: str
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    task = desktop_task()
+    staging, result = controlled_report_result(workspace, task)
+    metadata_path = result.processed_dir / "analysis-metadata.json"
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    metadata["datasets"]["commits"]["limitation_notes"] = [sensitive_text]
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+    with pytest.raises(WorkspaceIntegrityError, match="不安全|metadata"):
+        workspace.manifest_for(task, result, staging)
+
+    assert sensitive_text in metadata_path.read_text(encoding="utf-8")
+    assert list(workspace.snapshots_root.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "sensitive_text",
+    ["mailto:alice@example.com", "MacBook-Pro", "device_id=abc"],
+)
+def test_manifest_for_rejects_personal_or_machine_free_text_metadata(
     tmp_path: Path, sensitive_text: str
 ) -> None:
     workspace = DesktopWorkspace(tmp_path / "workspace")
