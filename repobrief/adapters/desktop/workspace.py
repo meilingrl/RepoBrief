@@ -20,7 +20,7 @@ from typing import Any, BinaryIO, Self
 from uuid import uuid4
 
 from repobrief.application.desktop.models import SnapshotRecord, TaskRecord
-from repobrief.application.models import ReportRequest, ReportResult
+from repobrief.application.models import DatasetSummary, ReportRequest, ReportResult
 from repobrief.domain.analysis_rules import format_utc
 from repobrief.domain.schemas import (
     ANALYZER_VERSION,
@@ -467,17 +467,11 @@ class DesktopWorkspace:
 
         managed = getattr(self, "_managed_root_fds", {})
         for descriptor in list(managed.values()):
-            try:
-                os.close(descriptor)
-            except OSError:
-                pass
+            _close_descriptor_quietly(descriptor)
         managed.clear()
         root_fd = getattr(self, "_root_fd", None)
         if root_fd is not None:
-            try:
-                os.close(root_fd)
-            except OSError:
-                pass
+            _close_descriptor_quietly(root_fd)
             self._root_fd = None
 
     def task_staging(self, task_id: str) -> Path:
@@ -521,7 +515,7 @@ class DesktopWorkspace:
             repository=task.request.repository,
             requested_from=task.request.requested_from,
             requested_to_exclusive=task.request.requested_to_exclusive,
-            data_dir=staging / "raw",
+            data_dir=staging,
             processed_dir=staging / "processed",
             output_dir=staging / "output",
             branch=task.request.branch,
@@ -537,30 +531,23 @@ class DesktopWorkspace:
         """Derive publication facts from the task's controlled evidence only."""
 
         task_id = self._validate_id(task.id, "task ID")
-        staging = self._controlled_staging(task_id, staging_dir)
+        staging = self._validate_staging_path(task_id, staging_dir)
         raw_root = staging / "raw"
         processed_root = staging / "processed"
         output_root = staging / "output"
-        for root, label in (
-            (raw_root, "raw staging"),
-            (processed_root, "processed staging"),
-            (output_root, "output staging"),
-        ):
-            self._require_controlled_directory(root, staging, label)
-
-        selection_under_raw = self._controlled_result_file(
+        selection_under_raw = self._result_relative_to_root(
             result.selection_path, raw_root, "selection"
         )
         if len(PurePosixPath(selection_under_raw).parts) != 1:
             raise WorkspaceIntegrityError("selection 必须位于受控 raw 根目录")
         selection_relative = (PurePosixPath("raw") / selection_under_raw).as_posix()
-        processed_under_root = self._controlled_result_directory(
+        processed_under_root = self._result_relative_to_root(
             result.processed_dir, processed_root, "processed result"
         )
         processed_relative = (
             PurePosixPath("processed") / processed_under_root
         ).as_posix()
-        report_under_root = self._controlled_result_file(
+        report_under_root = self._result_relative_to_root(
             result.report_path, output_root, "report"
         )
         report_relative = (PurePosixPath("output") / report_under_root).as_posix()
@@ -569,59 +556,94 @@ class DesktopWorkspace:
         ).as_posix()
 
         try:
-            staging_fd = _open_directory_path(staging)
-        except OSError as error:
-            raise WorkspaceIntegrityError("无法安全打开 task staging 目录") from error
-        try:
-            selection = self._read_json_relative_fd(
-                staging_fd, selection_relative, "selection"
-            )
-            selection_manifest = self._safe_relative_path(selection.get("manifest"))
-            raw_manifest_relative = (
-                PurePosixPath("raw") / selection_manifest
-            ).as_posix()
-            raw_manifest = self._read_json_relative_fd(
-                staging_fd, raw_manifest_relative, "raw manifest"
-            )
-            metadata = self._read_json_relative_fd(
-                staging_fd, metadata_relative, "analysis metadata"
-            )
-            manifest = self._manifest_from_controlled_metadata(
-                task,
-                raw_manifest,
-                metadata,
-            )
+            self._assert_managed_roots()
+            with self._managed_root_fd("staging") as staging_parent_fd:
+                staging_fd = self._open_directory_at(
+                    staging_parent_fd, task_id, "task staging"
+                )
+                try:
+                    self._require_entry_matches_fd(
+                        staging_parent_fd, task_id, staging_fd, "task staging"
+                    )
+                    self._require_same_managed_root_fd("staging", staging_parent_fd)
 
-            actual_files, actual_directories, _ = self._inventory_tree_fd(staging_fd)
-            if _MANIFEST_NAME in actual_files or _MANIFEST_NAME in actual_directories:
-                raise WorkspaceIntegrityError("staging 不得预先包含保留 manifest 文件")
-            allowed_roots = {"raw", "processed", "output"}
-            if any(
-                PurePosixPath(relative).parts[0] not in allowed_roots
-                for relative in actual_files | actual_directories
-            ):
-                raise WorkspaceIntegrityError("staging 包含受控报告根目录外的文件")
-            for required in ("raw", "processed", "output"):
-                if required not in actual_directories:
-                    raise WorkspaceIntegrityError("staging 缺少受控报告根目录")
-            required_results = {
-                selection_relative,
-                metadata_relative,
-                report_relative,
-            }
-            if not required_results.issubset(actual_files):
-                raise WorkspaceIntegrityError("report 结果未保留在受控 staging 中")
-            manifest["files"] = [
-                {
-                    "path": relative,
-                    "sha256": self._sha256_relative_file_fd(staging_fd, relative),
-                }
-                for relative in sorted(actual_files)
-            ]
-            self._validate_staging_evidence(staging, manifest, root_fd=staging_fd)
-            return manifest
-        finally:
-            os.close(staging_fd)
+                    selection = self._read_json_relative_fd(
+                        staging_fd, selection_relative, "selection"
+                    )
+                    selection_manifest = self._safe_relative_path(
+                        selection.get("manifest")
+                    )
+                    raw_manifest_relative = (
+                        PurePosixPath("raw") / selection_manifest
+                    ).as_posix()
+                    raw_manifest = self._read_json_relative_fd(
+                        staging_fd, raw_manifest_relative, "raw manifest"
+                    )
+                    metadata = self._read_json_relative_fd(
+                        staging_fd, metadata_relative, "analysis metadata"
+                    )
+                    manifest = self._manifest_from_controlled_metadata(
+                        task,
+                        raw_manifest,
+                        metadata,
+                    )
+                    self._require_report_result_matches_metadata(
+                        result, metadata, selection
+                    )
+
+                    actual_files, actual_directories, _ = self._inventory_tree_fd(
+                        staging_fd
+                    )
+                    if (
+                        _MANIFEST_NAME in actual_files
+                        or _MANIFEST_NAME in actual_directories
+                    ):
+                        raise WorkspaceIntegrityError(
+                            "staging 不得预先包含保留 manifest 文件"
+                        )
+                    allowed_roots = {"raw", "processed", "output"}
+                    if any(
+                        PurePosixPath(relative).parts[0] not in allowed_roots
+                        for relative in actual_files | actual_directories
+                    ):
+                        raise WorkspaceIntegrityError(
+                            "staging 包含受控报告根目录外的文件"
+                        )
+                    for required in ("raw", "processed", "output"):
+                        if required not in actual_directories:
+                            raise WorkspaceIntegrityError("staging 缺少受控报告根目录")
+                    required_results = {
+                        selection_relative,
+                        metadata_relative,
+                        report_relative,
+                    }
+                    if not required_results.issubset(actual_files):
+                        raise WorkspaceIntegrityError(
+                            "report 结果未保留在受控 staging 中"
+                        )
+                    manifest["files"] = [
+                        {
+                            "path": relative,
+                            "sha256": self._sha256_relative_file_fd(
+                                staging_fd, relative
+                            ),
+                        }
+                        for relative in sorted(actual_files)
+                    ]
+                    self._validate_staging_evidence(
+                        staging, manifest, root_fd=staging_fd
+                    )
+                    self._require_entry_matches_fd(
+                        staging_parent_fd, task_id, staging_fd, "task staging"
+                    )
+                    self._require_same_managed_root_fd("staging", staging_parent_fd)
+                    return manifest
+                finally:
+                    _close_descriptor_quietly(staging_fd)
+        except WorkspaceIntegrityError:
+            raise
+        except OSError as error:
+            raise WorkspaceIntegrityError("无法安全读取 task staging") from error
 
     def discard_staging(self, task_id: str) -> None:
         """Remove only one controlled staging tree without following symlinks."""
@@ -644,6 +666,11 @@ class DesktopWorkspace:
                     ) from error
                 if stat.S_ISLNK(details.st_mode) or not stat.S_ISDIR(details.st_mode):
                     raise WorkspaceIntegrityError("task staging 不是受控目录")
+                self._preflight_removable_tree_at(
+                    staging_parent_fd,
+                    task_id,
+                    expected_identity=_identity(details),
+                )
                 self._remove_tree_entry_at(
                     staging_parent_fd,
                     task_id,
@@ -1197,57 +1224,17 @@ class DesktopWorkspace:
         if path.resolve(strict=True) != path:
             raise WorkspaceIntegrityError(f"{label} 不得通过符号链接访问")
 
-    def _controlled_staging(self, task_id: str, staging: Path) -> Path:
-        expected = self.staging_root / task_id
-        candidate = Path(staging).expanduser().absolute()
-        if candidate != expected:
-            raise WorkspaceIntegrityError("staging 必须是该任务的受控目录")
-        self._assert_managed_roots()
-        with self._managed_root_fd("staging") as staging_parent_fd:
-            task_fd = self._open_directory_at(
-                staging_parent_fd, task_id, "task staging"
-            )
-            try:
-                self._require_entry_matches_fd(
-                    staging_parent_fd, task_id, task_fd, "task staging"
-                )
-                self._require_same_managed_root_fd("staging", staging_parent_fd)
-            finally:
-                os.close(task_fd)
-        return candidate
+    def _result_relative_to_root(self, value: Path, root: Path, label: str) -> str:
+        """Return a lexical result path; descriptor reads verify its filesystem entry."""
 
-    def _controlled_result_file(self, value: Path, root: Path, label: str) -> str:
-        candidate, relative = self._controlled_result_path(value, root, label)
-        try:
-            details = candidate.lstat()
-        except OSError as error:
-            raise WorkspaceIntegrityError(f"{label} 不可用") from error
-        if stat.S_ISLNK(details.st_mode) or not stat.S_ISREG(details.st_mode):
-            raise WorkspaceIntegrityError(f"{label} 必须是受控普通文件")
-        return relative
-
-    def _controlled_result_directory(self, value: Path, root: Path, label: str) -> str:
-        candidate, relative = self._controlled_result_path(value, root, label)
-        self._require_directory(candidate, label)
-        return relative
-
-    def _controlled_result_path(
-        self, value: Path, root: Path, label: str
-    ) -> tuple[Path, str]:
         candidate = Path(value).expanduser().absolute()
         try:
             relative = candidate.relative_to(root)
         except ValueError as error:
             raise WorkspaceIntegrityError(f"{label} 必须位于受控 staging 中") from error
-        try:
-            resolved = candidate.resolve(strict=True)
-        except OSError as error:
-            raise WorkspaceIntegrityError(f"{label} 不可用") from error
-        if candidate != resolved:
-            raise WorkspaceIntegrityError(f"{label} 不得通过符号链接访问")
         if not relative.parts:
             raise WorkspaceIntegrityError(f"{label} 不得等于受控根目录")
-        return candidate, self._safe_relative_path(relative.as_posix())
+        return self._safe_relative_path(relative.as_posix())
 
     def _read_json_relative_fd(
         self, root_fd: int, relative: str, label: str
@@ -1275,6 +1262,8 @@ class DesktopWorkspace:
     ) -> dict[str, object]:
         if not isinstance(raw_manifest, dict) or not isinstance(metadata, dict):
             raise WorkspaceIntegrityError("受控 manifest 元数据无效")
+        if "diagnostics" in metadata:
+            raise WorkspaceIntegrityError("analysis metadata 不得包含 diagnostics")
 
         repository = metadata.get("repository")
         if (
@@ -1401,6 +1390,48 @@ class DesktopWorkspace:
             "triggered_limits": triggered_limits,
         }
 
+    def _require_report_result_matches_metadata(
+        self,
+        result: ReportResult,
+        metadata: dict[str, Any],
+        selection: dict[str, Any],
+    ) -> None:
+        """Treat the worker result as a receipt that must match verified evidence."""
+
+        status = metadata.get("status")
+        if status not in VALID_COMPLETENESS or result.status != status:
+            raise WorkspaceIntegrityError("ReportResult status 与分析元数据不一致")
+        data_source = metadata.get("data_source")
+        if (
+            data_source not in {"api", "cache"}
+            or data_source != selection.get("data_source")
+            or result.data_source != data_source
+        ):
+            raise WorkspaceIntegrityError("ReportResult data_source 与分析元数据不一致")
+        collected_at = self._format_time(
+            metadata.get("collected_at"),
+            "analysis metadata collected_at",
+            require_canonical=True,
+        )
+        if result.collected_at != collected_at:
+            raise WorkspaceIntegrityError(
+                "ReportResult collected_at 与分析元数据不一致"
+            )
+        datasets = metadata.get("datasets")
+        if not isinstance(datasets, dict):
+            raise WorkspaceIntegrityError("analysis metadata datasets 无效")
+        expected_datasets: list[DatasetSummary] = []
+        for name, quality in datasets.items():
+            self._safe_key(name, "dataset")
+            if not isinstance(quality, dict):
+                raise WorkspaceIntegrityError("analysis metadata dataset 无效")
+            completeness = quality.get("effective_completeness")
+            if completeness not in VALID_COMPLETENESS:
+                raise WorkspaceIntegrityError("analysis metadata dataset 状态无效")
+            expected_datasets.append(DatasetSummary(name, completeness))
+        if result.datasets != tuple(expected_datasets):
+            raise WorkspaceIntegrityError("ReportResult datasets 与分析元数据不一致")
+
     @classmethod
     def _raw_manifest_hashes(cls, raw_manifest: dict[str, Any]) -> dict[str, list[str]]:
         datasets = raw_manifest.get("datasets")
@@ -1421,6 +1452,55 @@ class DesktopWorkspace:
                 and _SHA256_RE.fullmatch(item["sha256"])
             ]
         return hashes_by_dataset
+
+    @classmethod
+    def _preflight_removable_tree_at(
+        cls,
+        parent_fd: int,
+        name: str,
+        *,
+        expected_identity: tuple[int, int],
+    ) -> None:
+        """Reject unsafe entries in the complete tree before deleting anything."""
+
+        try:
+            details = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        except OSError as error:
+            raise WorkspaceIntegrityError("受控 staging 条目不可用") from error
+        if _identity(details) != expected_identity:
+            raise WorkspaceIntegrityError("受控 staging 条目已变化")
+        if stat.S_ISLNK(details.st_mode):
+            raise WorkspaceIntegrityError("受控 staging 不得是符号链接")
+        if stat.S_ISREG(details.st_mode):
+            if details.st_nlink != 1:
+                raise WorkspaceIntegrityError("受控 staging 文件不得具有硬链接")
+            return
+        if not stat.S_ISDIR(details.st_mode):
+            raise WorkspaceIntegrityError("受控 staging 包含非普通文件系统条目")
+
+        directory_fd = cls._open_directory_at(parent_fd, name, "task staging")
+        try:
+            cls._require_entry_matches_fd(parent_fd, name, directory_fd, "task staging")
+            if _identity(os.fstat(directory_fd)) != expected_identity:
+                raise WorkspaceIntegrityError("受控 staging 条目已变化")
+            for child_name in sorted(os.listdir(directory_fd)):
+                child = os.stat(
+                    child_name,
+                    dir_fd=directory_fd,
+                    follow_symlinks=False,
+                )
+                cls._preflight_removable_tree_at(
+                    directory_fd,
+                    child_name,
+                    expected_identity=_identity(child),
+                )
+            cls._require_entry_matches_fd(parent_fd, name, directory_fd, "task staging")
+        except WorkspaceIntegrityError:
+            raise
+        except OSError as error:
+            raise WorkspaceIntegrityError("无法读取 staging 条目") from error
+        finally:
+            _close_descriptor_quietly(directory_fd)
 
     @classmethod
     def _remove_tree_entry_at(

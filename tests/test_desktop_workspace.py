@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import stat
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,6 +20,9 @@ from repobrief.adapters.desktop.workspace import (
 )
 from repobrief.application.desktop.models import TaskRecord, TaskRequest
 from repobrief.application.models import DatasetSummary, ReportResult
+from repobrief.application.report import ReportService
+from repobrief.runtime import LocalBackend
+from tests.test_end_to_end import collection_client
 
 
 def sha256(path: Path) -> str:
@@ -137,10 +141,11 @@ def controlled_report_result(
 ) -> tuple[Path, ReportResult]:
     """Write the minimal controlled raw and analysis evidence for one task."""
 
-    request = workspace.report_request_for(task)
     staging = workspace.task_staging(task.id)
-    raw_manifest = request.data_dir / "snapshot" / "manifest.json"
-    selection = request.data_dir / "selection.json"
+    request = workspace.report_request_for(task)
+    raw_root = staging / "raw"
+    raw_manifest = raw_root / "snapshot" / "manifest.json"
+    selection = raw_root / "selection.json"
     processed = request.processed_dir / "run-1"
     report = request.output_dir / "run-1" / "report.md"
     metadata = processed / "analysis-metadata.json"
@@ -195,10 +200,8 @@ def controlled_report_result(
                 "actual_budget": {"max_pages": 37},
                 "triggered_limits": [],
                 "datasets": {"commits": {"effective_completeness": "complete"}},
-                "diagnostics": {
-                    "machine": "/Users/secret-machine",
-                    "token": "Bearer private-token",
-                },
+                "status": "complete",
+                "data_source": "api",
             }
         ),
         encoding="utf-8",
@@ -210,7 +213,7 @@ def controlled_report_result(
         selection_path=selection,
         status="complete",
         data_source="api",
-        collected_at="untrusted-result-time",
+        collected_at="2026-01-01T00:00:00Z",
         datasets=(DatasetSummary("commits", "complete"),),
     )
 
@@ -229,13 +232,51 @@ def test_report_request_for_uses_only_the_task_controlled_staging_roots(
     assert request.requested_to_exclusive == task.request.requested_to_exclusive
     assert request.branch == "release/2025"
     assert request.max_pages == 37
-    assert request.data_dir == staging / "raw"
+    assert request.data_dir == staging
     assert request.processed_dir == staging / "processed"
     assert request.output_dir == staging / "output"
     assert all(
-        root.parent == staging
-        for root in (request.data_dir, request.processed_dir, request.output_dir)
+        root.parent == staging for root in (request.processed_dir, request.output_dir)
     )
+
+
+def test_report_request_for_runs_real_pipeline_inside_controlled_staging(
+    tmp_path: Path,
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    task = TaskRecord(
+        id="00000000-0000-4000-8000-000000000002",
+        state="running",
+        created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        request=TaskRequest.from_input(
+            "example/project",
+            from_date="2025-01-01",
+            to_date="2025-12-31",
+            max_pages=37,
+        ),
+    )
+    request = workspace.report_request_for(task)
+    result = ReportService(LocalBackend(collection_client())).run(request)
+    staging = workspace.task_staging(task.id)
+
+    assert result.selection_path.parent == staging / "raw"
+    assert result.selection_path.name.startswith("selection-")
+    assert result.selection_path.is_file()
+    assert result.processed_dir.is_relative_to(staging / "processed")
+    assert result.report_path.is_relative_to(staging / "output")
+    assert not (staging / "raw" / "raw").exists()
+
+    manifest = workspace.manifest_for(task, result, staging)
+    snapshot = workspace.publish_snapshot(task.id, staging, manifest)
+    exported = workspace.export_snapshot(snapshot.id)
+
+    assert workspace.verify_snapshot(snapshot.id).verified is True
+    assert (workspace.snapshot_paths(snapshot.id).root / "raw").is_dir()
+    assert (workspace.snapshot_paths(snapshot.id).root / "processed").is_dir()
+    assert (workspace.snapshot_paths(snapshot.id).root / "output").is_dir()
+    assert (exported / "raw").is_dir()
+    assert (exported / "processed").is_dir()
+    assert (exported / "output").is_dir()
 
 
 def test_manifest_for_derives_only_controlled_metadata_and_relative_evidence(
@@ -246,8 +287,6 @@ def test_manifest_for_derives_only_controlled_metadata_and_relative_evidence(
     staging, result = controlled_report_result(workspace, task)
 
     manifest = workspace.manifest_for(task, result, staging)
-    serialized = json.dumps(manifest, sort_keys=True)
-
     assert manifest["repository"] == "owner/repo"
     assert manifest["branch"] == "release/2025"
     assert manifest["requested_from"] == "2025-01-01T00:00:00Z"
@@ -263,15 +302,74 @@ def test_manifest_for_derives_only_controlled_metadata_and_relative_evidence(
         "processed/run-1/metrics.json",
         "output/run-1/report.md",
     }
-    assert str(staging) not in serialized
-    assert "private-token" not in serialized
-    assert "secret-machine" not in serialized
-    assert "https://" not in serialized
     assert not (staging / "snapshot-manifest.json").exists()
     assert list(workspace.snapshots_root.iterdir()) == []
 
     snapshot = workspace.publish_snapshot(task.id, staging, manifest)
     assert workspace.verify_snapshot(snapshot.id).verified is True
+
+
+@pytest.mark.parametrize(
+    ("field", "forged_value"),
+    [
+        ("status", "partial"),
+        ("data_source", "cache"),
+        ("collected_at", "2026-01-02T00:00:00Z"),
+        ("datasets", (DatasetSummary("commits", "partial"),)),
+    ],
+)
+def test_manifest_for_rejects_forged_report_result_metadata(
+    tmp_path: Path, field: str, forged_value: object
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    task = desktop_task()
+    staging, result = controlled_report_result(workspace, task)
+    values = {
+        "status": result.status,
+        "data_source": result.data_source,
+        "collected_at": result.collected_at,
+        "datasets": result.datasets,
+    }
+    values[field] = forged_value
+    forged = ReportResult(
+        report_path=result.report_path,
+        processed_dir=result.processed_dir,
+        selection_path=result.selection_path,
+        status=values["status"],  # type: ignore[arg-type]
+        data_source=values["data_source"],  # type: ignore[arg-type]
+        collected_at=values["collected_at"],  # type: ignore[arg-type]
+        datasets=values["datasets"],  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(WorkspaceIntegrityError, match="ReportResult|result|分析"):
+        workspace.manifest_for(task, forged, staging)
+
+    assert staging.exists()
+    assert list(workspace.snapshots_root.iterdir()) == []
+    assert list(workspace.exports_root.iterdir()) == []
+
+
+def test_manifest_for_rejects_sensitive_analysis_diagnostics_before_publish_or_export(
+    tmp_path: Path,
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    task = desktop_task()
+    staging, result = controlled_report_result(workspace, task)
+    metadata_path = result.processed_dir / "analysis-metadata.json"
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    metadata["diagnostics"] = {
+        "machine_path": "/Users/private-machine",
+        "authorization": "Bearer private-token",
+    }
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+    with pytest.raises(WorkspaceIntegrityError, match="diagnostics|诊断"):
+        workspace.manifest_for(task, result, staging)
+
+    assert metadata_path.exists()
+    assert staging.exists()
+    assert list(workspace.snapshots_root.iterdir()) == []
+    assert list(workspace.exports_root.iterdir()) == []
 
 
 @pytest.mark.parametrize(
@@ -338,6 +436,61 @@ def test_discard_staging_removes_only_the_exact_task_tree_and_is_idempotent(
 
     assert protected.read_text(encoding="utf-8") == "protected"
     assert sentinel.read_text(encoding="utf-8") == "keep"
+
+
+def test_discard_staging_preflights_entire_tree_before_any_deletion(
+    tmp_path: Path,
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    staging = workspace.task_staging("task-1")
+    regular = staging / "a-regular.txt"
+    regular.write_text("preserve", encoding="utf-8")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside", encoding="utf-8")
+    (staging / "z-symlink").symlink_to(outside)
+
+    with pytest.raises(WorkspaceIntegrityError, match="符号链接|普通|staging"):
+        workspace.discard_staging("task-1")
+
+    assert regular.read_text(encoding="utf-8") == "preserve"
+    assert outside.read_text(encoding="utf-8") == "outside"
+
+
+def test_manifest_for_rejects_staging_replaced_after_preflight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    task = desktop_task()
+    staging, result = controlled_report_result(workspace, task)
+    retained = tmp_path / "retained-staging"
+    original_matches = workspace._require_entry_matches_fd
+    swapped = False
+
+    def match_then_replace(
+        parent_fd: int, name: str, descriptor: int, label: str
+    ) -> None:
+        nonlocal swapped
+        original_matches(parent_fd, name, descriptor, label)
+        if label == "task staging" and not swapped:
+            os.replace(staging, retained)
+            shutil.copytree(retained, staging)
+            (staging / "output" / "run-1" / "report.md").write_text(
+                "substituted facts", encoding="utf-8"
+            )
+            swapped = True
+
+    monkeypatch.setattr(workspace, "_require_entry_matches_fd", match_then_replace)
+
+    with pytest.raises(WorkspaceIntegrityError, match="task staging|受控|变化"):
+        workspace.manifest_for(task, result, staging)
+
+    assert (retained / "output" / "run-1" / "report.md").read_text(
+        encoding="utf-8"
+    ) == "facts"
+    assert (staging / "output" / "run-1" / "report.md").read_text(
+        encoding="utf-8"
+    ) == "substituted facts"
+    assert list(workspace.snapshots_root.iterdir()) == []
 
 
 @pytest.mark.parametrize("managed_child", ["staging", "snapshots", "exports", "trash"])
