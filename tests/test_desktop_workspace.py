@@ -586,6 +586,9 @@ def test_manifest_for_rejects_opaque_credential_in_free_text_metadata(
         "device_id=abc",
         "GitHub API returned HTTP 500 203.0.113.1",
         "123456789012345",
+        "4111 1111 1111 1111",
+        "123 456 7890",
+        "12345 67890",
     ],
 )
 def test_manifest_for_rejects_personal_or_machine_free_text_metadata(
