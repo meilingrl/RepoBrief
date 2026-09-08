@@ -45,6 +45,11 @@ _SENSITIVE_METADATA_TEXT_RE = re.compile(
     r"session|machine|device|hostname|serial)\b",
     re.IGNORECASE,
 )
+_OPAQUE_CREDENTIAL_RE = re.compile(
+    r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+    r"eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|"
+    r"[A-Za-z0-9_-]{32,})\b"
+)
 _DESKTOP_MANIFEST_FIELDS = frozenset(
     {
         "desktop_manifest_version",
@@ -695,6 +700,9 @@ class DesktopWorkspace:
                         }
                         for relative in sorted(actual_files)
                     ]
+                    self._verify_raw_manifest_files(
+                        staging_fd, raw_manifest_relative, raw_manifest
+                    )
                     self._validate_staging_evidence(
                         staging, manifest, root_fd=staging_fd
                     )
@@ -2638,6 +2646,7 @@ class DesktopWorkspace:
             or _WINDOWS_ABSOLUTE_RE.match(value)
             or "://" in value
             or _SENSITIVE_METADATA_TEXT_RE.search(value)
+            or _OPAQUE_CREDENTIAL_RE.search(value)
         ):
             raise WorkspaceIntegrityError(f"{label} 包含不安全文本")
         return value

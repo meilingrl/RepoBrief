@@ -409,6 +409,33 @@ def test_manifest_for_rejects_raw_page_changed_after_analysis(
     assert list(workspace.exports_root.iterdir()) == []
 
 
+def test_manifest_for_revalidates_raw_page_after_enumerating_staging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    task = desktop_task()
+    staging, result = controlled_report_result(workspace, task)
+    raw_page = staging / "raw" / "snapshot" / "commits.json"
+    original_inventory = workspace._inventory_tree_fd
+    mutated = False
+
+    def inventory_then_mutate(*args: Any, **kwargs: Any):
+        nonlocal mutated
+        inventory = original_inventory(*args, **kwargs)
+        if not mutated:
+            raw_page.write_text('[{"sha":"tampered"}]\n', encoding="utf-8")
+            mutated = True
+        return inventory
+
+    monkeypatch.setattr(workspace, "_inventory_tree_fd", inventory_then_mutate)
+
+    with pytest.raises(WorkspaceIntegrityError, match="raw manifest|原始|哈希"):
+        workspace.manifest_for(task, result, staging)
+
+    assert mutated is True
+    assert list(workspace.snapshots_root.iterdir()) == []
+
+
 @pytest.mark.parametrize("location", ["limitation_note", "chart_note"])
 def test_manifest_for_rejects_sensitive_free_text_metadata(
     tmp_path: Path, location: str
@@ -436,6 +463,31 @@ def test_manifest_for_rejects_sensitive_free_text_metadata(
     assert sensitive_text in metadata_path.read_text(encoding="utf-8")
     assert list(workspace.snapshots_root.iterdir()) == []
     assert list(workspace.exports_root.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "sensitive_text",
+    [
+        "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdef",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepartlong",
+    ],
+)
+def test_manifest_for_rejects_opaque_credential_in_free_text_metadata(
+    tmp_path: Path, sensitive_text: str
+) -> None:
+    workspace = DesktopWorkspace(tmp_path / "workspace")
+    task = desktop_task()
+    staging, result = controlled_report_result(workspace, task)
+    metadata_path = result.processed_dir / "analysis-metadata.json"
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    metadata["datasets"]["commits"]["limitation_notes"] = [sensitive_text]
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+    with pytest.raises(WorkspaceIntegrityError, match="不安全|metadata"):
+        workspace.manifest_for(task, result, staging)
+
+    assert sensitive_text in metadata_path.read_text(encoding="utf-8")
+    assert list(workspace.snapshots_root.iterdir()) == []
 
 
 @pytest.mark.parametrize(
