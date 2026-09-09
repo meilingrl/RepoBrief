@@ -1,0 +1,147 @@
+"""Application services for browsing, exporting, and deleting snapshots."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+from repobrief.application.desktop.models import SnapshotRecord
+
+IntegrityStatus = Literal["verified", "unverified", "missing"]
+
+
+class SnapshotNotFoundError(LookupError):
+    """Raised when a snapshot is absent from the durable index."""
+
+
+class SnapshotIntegrityError(ValueError):
+    """Raised when an operation requires verified evidence."""
+
+
+@dataclass(frozen=True)
+class SnapshotInspection:
+    """Stable service-level integrity result."""
+
+    snapshot_id: str
+    status: IntegrityStatus
+    errors: tuple[str, ...] = ()
+
+    @property
+    def verified(self) -> bool:
+        return self.status == "verified"
+
+
+@dataclass(frozen=True)
+class SnapshotDetail:
+    """Snapshot index, controlled paths, manifest, and integrity state."""
+
+    snapshot: SnapshotRecord
+    paths: Any
+    manifest: dict[str, Any]
+    verification: SnapshotInspection
+
+
+@dataclass(frozen=True)
+class DeletePreview:
+    """User-visible impact summary shown before deletion."""
+
+    snapshot_id: str
+    file_count: int
+    reclaimable_bytes: int
+
+
+@dataclass(frozen=True)
+class DeleteResult:
+    """Result of moving a snapshot to recoverable workspace trash."""
+
+    snapshot_id: str
+    recoverable: bool
+    location: Path
+
+
+class SnapshotService:
+    """Coordinate durable snapshot indexes with controlled workspace operations."""
+
+    def __init__(self, *, store: Any, workspace: Any) -> None:
+        self.store = store
+        self.workspace = workspace
+
+    def list(self) -> list[SnapshotRecord]:
+        """List snapshot indexes in the store's stable newest-first order."""
+
+        return self.store.list_snapshots()
+
+    def detail(self, snapshot_id: str) -> SnapshotDetail:
+        """Return a snapshot's manifest and non-destructive integrity state."""
+
+        snapshot = self._snapshot(snapshot_id)
+        paths = self.workspace.snapshot_paths(snapshot.id)
+        inspection = self.verify(snapshot.id)
+        if inspection.status == "missing":
+            raise SnapshotNotFoundError(f"snapshot does not exist: {snapshot.id}")
+        try:
+            manifest = self.workspace.read_snapshot_manifest(snapshot.id)
+        except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
+            manifest = {}
+            inspection = SnapshotInspection(
+                snapshot.id, "unverified", inspection.errors + (str(error),)
+            )
+        if not isinstance(manifest, dict):
+            manifest = {}
+        return SnapshotDetail(snapshot, paths, manifest, inspection)
+
+    def verify(self, snapshot_id: str) -> SnapshotInspection:
+        """Return verified, unverified, or missing without modifying evidence."""
+
+        snapshot = self.store.get_snapshot(snapshot_id)
+        if snapshot is None:
+            return SnapshotInspection(
+                snapshot_id, "missing", ("snapshot index missing",)
+            )
+        result = self.workspace.verify_snapshot(snapshot.id)
+        if result.verified:
+            return SnapshotInspection(snapshot.id, "verified")
+        root = self.workspace.snapshot_paths(snapshot.id).root
+        if not root.exists():
+            return SnapshotInspection(snapshot.id, "missing", result.errors)
+        return SnapshotInspection(snapshot.id, "unverified", result.errors)
+
+    def export(self, snapshot_id: str) -> Path:
+        """Export one verified snapshot as a controlled evidence-only ZIP."""
+
+        snapshot = self._snapshot(snapshot_id)
+        inspection = self.verify(snapshot.id)
+        if inspection.status != "verified":
+            raise SnapshotIntegrityError(
+                f"快照校验状态为 {inspection.status}: {snapshot.id}"
+            )
+        return self.workspace.export_snapshot_archive(snapshot.id)
+
+    def delete_preview(self, snapshot_id: str) -> DeletePreview:
+        """Calculate deletion impact before moving any evidence."""
+
+        snapshot = self._snapshot(snapshot_id)
+        usage = self.workspace.snapshot_usage(snapshot.id)
+        return DeletePreview(
+            snapshot_id=snapshot.id,
+            file_count=usage.file_count,
+            reclaimable_bytes=usage.reclaimable_bytes,
+        )
+
+    def delete(self, snapshot_id: str) -> DeleteResult:
+        """Move evidence to recoverable trash, then remove its live index."""
+
+        snapshot = self._snapshot(snapshot_id)
+        location = self.workspace.move_snapshot_to_trash(snapshot.id)
+        self.store.delete_snapshot(snapshot.id)
+        return DeleteResult(
+            snapshot.id, recoverable=location.exists(), location=location
+        )
+
+    def _snapshot(self, snapshot_id: str) -> SnapshotRecord:
+        snapshot = self.store.get_snapshot(snapshot_id)
+        if snapshot is None:
+            raise SnapshotNotFoundError(f"snapshot does not exist: {snapshot_id}")
+        return snapshot

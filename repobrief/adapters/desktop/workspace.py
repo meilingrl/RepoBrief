@@ -11,6 +11,7 @@ import os
 import re
 import stat
 import sys
+import zipfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -169,6 +170,15 @@ class SnapshotVerification:
     id: str
     verified: bool
     errors: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class SnapshotUsage:
+    """Bounded, non-secret impact summary for recoverable deletion."""
+
+    id: str
+    file_count: int
+    reclaimable_bytes: int
 
 
 @dataclass(frozen=True)
@@ -969,6 +979,30 @@ class DesktopWorkspace:
                 snapshot_id, False, ("snapshot manifest or evidence invalid",)
             )
 
+    def read_snapshot_manifest(self, snapshot_id: str) -> dict[str, Any]:
+        """Read one snapshot manifest through the controlled descriptor boundary."""
+
+        snapshot_id = self._validate_id(snapshot_id, "snapshot ID")
+        self._assert_managed_roots()
+        try:
+            with self._managed_root_fd("snapshots") as snapshots_fd:
+                snapshot_fd = self._open_directory_at(
+                    snapshots_fd, snapshot_id, "snapshot"
+                )
+                try:
+                    self._require_entry_matches_fd(
+                        snapshots_fd, snapshot_id, snapshot_fd, "snapshot"
+                    )
+                    manifest, _ = self._read_manifest_fd(snapshot_fd)
+                    self._require_entry_matches_fd(
+                        snapshots_fd, snapshot_id, snapshot_fd, "snapshot"
+                    )
+                    return manifest
+                finally:
+                    _close_descriptor_quietly(snapshot_fd)
+        except (WorkspaceIntegrityError, OSError, UnicodeError, json.JSONDecodeError):
+            raise WorkspaceIntegrityError("无法安全读取快照 manifest") from None
+
     def snapshot_paths(self, snapshot_id: str) -> SnapshotPaths:
         """Return paths derived only from a validated opaque snapshot ID."""
 
@@ -1145,6 +1179,75 @@ class DesktopWorkspace:
         except (OSError, UnicodeError, json.JSONDecodeError) as error:
             raise WorkspaceIntegrityError("无法创建快照导出") from error
         return destination
+
+    def export_snapshot_archive(self, snapshot_id: str) -> Path:
+        """Create a ZIP containing only the verified controlled export tree."""
+
+        snapshot_id = self._validate_id(snapshot_id, "snapshot ID")
+        exported = self.export_snapshot(snapshot_id)
+        archive_name = f"{snapshot_id}-{uuid4().hex}.zip"
+        archive = self.exports_root / archive_name
+        temporary = self.exports_root / f".{archive_name}.tmp"
+        try:
+            with zipfile.ZipFile(
+                temporary, mode="x", compression=zipfile.ZIP_DEFLATED
+            ) as package:
+                for path in sorted(exported.rglob("*")):
+                    details = path.lstat()
+                    if stat.S_ISDIR(details.st_mode):
+                        continue
+                    if stat.S_ISLNK(details.st_mode) or not stat.S_ISREG(
+                        details.st_mode
+                    ):
+                        raise WorkspaceIntegrityError("导出树只允许普通证据文件")
+                    relative = path.relative_to(exported).as_posix()
+                    if relative != _MANIFEST_NAME:
+                        self._safe_relative_path(relative)
+                    package.write(path, relative)
+            os.replace(temporary, archive)
+        except (
+            OSError,
+            ValueError,
+            WorkspaceIntegrityError,
+            zipfile.BadZipFile,
+        ) as error:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise WorkspaceIntegrityError("无法创建证据 ZIP 导出") from error
+        return archive
+
+    def snapshot_usage(self, snapshot_id: str) -> SnapshotUsage:
+        """Calculate deletion impact without following links or reading contents."""
+
+        snapshot_id = self._validate_id(snapshot_id, "snapshot ID")
+        self._assert_managed_roots()
+        try:
+            with self._managed_root_fd("snapshots") as snapshots_fd:
+                snapshot_fd = self._open_directory_at(
+                    snapshots_fd, snapshot_id, "snapshot"
+                )
+                try:
+                    self._require_entry_matches_fd(
+                        snapshots_fd, snapshot_id, snapshot_fd, "snapshot"
+                    )
+                    files, _, _ = self._inventory_tree_fd(snapshot_fd)
+                    total = 0
+                    for relative in files:
+                        with self._open_regular_relative_fd(
+                            snapshot_fd, relative
+                        ) as handle:
+                            total += os.fstat(handle.fileno()).st_size
+                    return SnapshotUsage(snapshot_id, len(files), total)
+                finally:
+                    _close_descriptor_quietly(snapshot_fd)
+        except FileNotFoundError as error:
+            raise WorkspaceIntegrityError("快照不存在") from error
+        except WorkspaceIntegrityError:
+            raise
+        except OSError as error:
+            raise WorkspaceIntegrityError("无法计算快照删除影响") from error
 
     def move_snapshot_to_trash(self, snapshot_id: str) -> Path:
         """Move a snapshot to recoverable trash without recursive deletion."""

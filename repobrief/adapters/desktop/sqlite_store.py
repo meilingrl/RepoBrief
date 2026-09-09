@@ -283,6 +283,27 @@ class SqliteTaskStore:
                 ).fetchall()
         return [self._snapshot_from_row(row) for row in rows]
 
+    def get_snapshot(self, snapshot_id: str) -> SnapshotRecord | None:
+        """Return one snapshot index by its opaque UUID."""
+
+        self._validate_uuid4(snapshot_id, "快照 ID")
+        with self._connection_lock:
+            row = self._connection.execute(
+                "SELECT * FROM snapshots WHERE id = ?", (snapshot_id,)
+            ).fetchone()
+        return None if row is None else self._snapshot_from_row(row)
+
+    def delete_snapshot(self, snapshot_id: str) -> None:
+        """Remove an index after its evidence has moved to recoverable trash."""
+
+        self._validate_uuid4(snapshot_id, "快照 ID")
+        with self._write_transaction() as connection:
+            connection.execute("DELETE FROM snapshots WHERE id = ?", (snapshot_id,))
+            connection.execute(
+                "UPDATE tasks SET snapshot_id = NULL WHERE snapshot_id = ?",
+                (snapshot_id,),
+            )
+
     def mark_active_tasks_interrupted(self, now: datetime) -> list[str]:
         """Recover after restart by terminally interrupting active tasks once."""
 
