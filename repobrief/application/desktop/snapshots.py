@@ -5,11 +5,40 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 from repobrief.application.desktop.models import SnapshotRecord
 
 IntegrityStatus = Literal["verified", "unverified", "missing"]
+
+
+class _SnapshotPaths(Protocol):
+    root: Path
+    manifest: Path
+
+
+class _SnapshotStore(Protocol):
+    def list_snapshots(self) -> list[SnapshotRecord]: ...
+
+    def get_snapshot(self, snapshot_id: str) -> SnapshotRecord | None: ...
+
+    def delete_snapshot(self, snapshot_id: str) -> None: ...
+
+
+class _SnapshotWorkspace(Protocol):
+    def snapshot_paths(self, snapshot_id: str) -> _SnapshotPaths: ...
+
+    def verify_snapshot(self, snapshot_id: str) -> Any: ...
+
+    def read_snapshot_manifest(self, snapshot_id: str) -> dict[str, Any]: ...
+
+    def export_snapshot_archive(self, snapshot_id: str) -> Path: ...
+
+    def snapshot_usage(self, snapshot_id: str) -> Any: ...
+
+    def move_snapshot_to_trash(self, snapshot_id: str) -> Path: ...
+
+    def restore_snapshot_from_trash(self, snapshot_id: str) -> Path: ...
 
 
 class SnapshotNotFoundError(LookupError):
@@ -38,7 +67,7 @@ class SnapshotDetail:
     """Snapshot index, controlled paths, manifest, and integrity state."""
 
     snapshot: SnapshotRecord
-    paths: Any
+    paths: _SnapshotPaths
     manifest: dict[str, Any]
     verification: SnapshotInspection
 
@@ -64,7 +93,7 @@ class DeleteResult:
 class SnapshotService:
     """Coordinate durable snapshot indexes with controlled workspace operations."""
 
-    def __init__(self, *, store: Any, workspace: Any) -> None:
+    def __init__(self, *, store: _SnapshotStore, workspace: _SnapshotWorkspace) -> None:
         self.store = store
         self.workspace = workspace
 
@@ -135,7 +164,11 @@ class SnapshotService:
 
         snapshot = self._snapshot(snapshot_id)
         location = self.workspace.move_snapshot_to_trash(snapshot.id)
-        self.store.delete_snapshot(snapshot.id)
+        try:
+            self.store.delete_snapshot(snapshot.id)
+        except Exception:
+            self.workspace.restore_snapshot_from_trash(snapshot.id)
+            raise
         return DeleteResult(
             snapshot.id, recoverable=location.exists(), location=location
         )

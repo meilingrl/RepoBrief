@@ -1192,18 +1192,16 @@ class DesktopWorkspace:
             with zipfile.ZipFile(
                 temporary, mode="x", compression=zipfile.ZIP_DEFLATED
             ) as package:
-                for path in sorted(exported.rglob("*")):
-                    details = path.lstat()
-                    if stat.S_ISDIR(details.st_mode):
-                        continue
-                    if stat.S_ISLNK(details.st_mode) or not stat.S_ISREG(
-                        details.st_mode
-                    ):
-                        raise WorkspaceIntegrityError("导出树只允许普通证据文件")
-                    relative = path.relative_to(exported).as_posix()
-                    if relative != _MANIFEST_NAME:
-                        self._safe_relative_path(relative)
-                    package.write(path, relative)
+                manifest, manifest_bytes = self._read_manifest(exported)
+                validated = self._validate_desktop_manifest(
+                    manifest, expected_snapshot_id=snapshot_id
+                )
+                package.writestr(_MANIFEST_NAME, manifest_bytes)
+                for relative, expected_hash in validated.files:
+                    content = self._read_relative_bytes(exported, relative)
+                    if hashlib.sha256(content).hexdigest() != expected_hash:
+                        raise WorkspaceIntegrityError(f"导出证据哈希不匹配：{relative}")
+                    package.writestr(relative, content)
             os.replace(temporary, archive)
         except (
             OSError,
@@ -1287,6 +1285,45 @@ class DesktopWorkspace:
                     _close_descriptor_quietly(source_fd)
         except OSError as error:
             raise WorkspaceIntegrityError("无法移动快照到回收站") from error
+        return destination
+
+    def restore_snapshot_from_trash(self, snapshot_id: str) -> Path:
+        """Restore one just-deleted snapshot from its controlled trash entry."""
+
+        snapshot_id = self._validate_id(snapshot_id, "snapshot ID")
+        self._assert_managed_roots()
+        source = self.trash_root / snapshot_id
+        destination = self.snapshots_root / snapshot_id
+        try:
+            with (
+                self._managed_root_fd("snapshots") as snapshots_fd,
+                self._managed_root_fd("trash") as trash_fd,
+            ):
+                source_fd = self._open_directory_at(
+                    trash_fd, snapshot_id, "trash snapshot"
+                )
+                try:
+                    self._require_entry_matches_fd(
+                        trash_fd, snapshot_id, source_fd, "trash snapshot"
+                    )
+                    if _entry_exists_at(snapshots_fd, snapshot_id):
+                        raise WorkspaceIntegrityError("快照恢复目标已存在")
+                    self._rename_finalized_tree_no_replace(
+                        source_fd,
+                        source,
+                        destination,
+                        source_parent_fd=trash_fd,
+                        destination_parent_fd=snapshots_fd,
+                        source_name=snapshot_id,
+                        destination_name=snapshot_id,
+                        require_read_only=False,
+                    )
+                finally:
+                    _close_descriptor_quietly(source_fd)
+        except WorkspaceIntegrityError:
+            raise
+        except OSError as error:
+            raise WorkspaceIntegrityError("无法从回收站恢复快照") from error
         return destination
 
     def _assert_managed_roots(self) -> None:

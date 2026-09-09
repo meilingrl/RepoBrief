@@ -13,7 +13,11 @@ from repobrief.application.desktop.snapshots import (
     SnapshotNotFoundError,
     SnapshotService,
 )
-from tests.test_desktop_workspace import controlled_report_result, desktop_task
+from tests.test_desktop_workspace import (
+    allow_owner_write,
+    controlled_report_result,
+    desktop_task,
+)
 
 
 def prepared_snapshot(tmp_path: Path) -> tuple[SnapshotService, DesktopWorkspace, str]:
@@ -99,6 +103,43 @@ def test_export_rejects_tampered_snapshot_without_creating_archive(
     assert manifest_path.exists()
     assert list(workspace.exports_root.glob("*.zip")) == []
     assert manifest["snapshot_id"] == snapshot_id
+
+
+def test_export_ignores_files_added_after_verified_export_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, workspace, snapshot_id = prepared_snapshot(tmp_path)
+    original_export = workspace.export_snapshot
+
+    def export_then_add_file(value: str) -> Path:
+        exported = original_export(value)
+        allow_owner_write(exported)
+        (exported / "diagnostic.log").write_text("must not ship", encoding="utf-8")
+        return exported
+
+    monkeypatch.setattr(workspace, "export_snapshot", export_then_add_file)
+
+    archive = service.export(snapshot_id)
+
+    with ZipFile(archive) as package:
+        assert "diagnostic.log" not in package.namelist()
+
+
+def test_delete_restores_snapshot_when_index_removal_fails(tmp_path: Path) -> None:
+    service, workspace, snapshot_id = prepared_snapshot(tmp_path)
+    original_delete = service.store.delete_snapshot
+
+    def fail_delete(value: str) -> None:
+        raise RuntimeError("index unavailable")
+
+    service.store.delete_snapshot = fail_delete  # type: ignore[method-assign]
+
+    with pytest.raises(RuntimeError, match="index unavailable"):
+        service.delete(snapshot_id)
+
+    assert workspace.snapshot_paths(snapshot_id).root.exists()
+    assert list(workspace.trash_root.iterdir()) == []
+    service.store.delete_snapshot = original_delete  # type: ignore[method-assign]
 
 
 def test_delete_preview_reports_impact_and_delete_moves_snapshot_to_trash(
