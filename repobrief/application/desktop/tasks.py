@@ -206,31 +206,33 @@ class TaskService:
             return recovered
 
     def _on_worker_message(self, task_id: str, message: WorkerMessage) -> None:
+        request_worker_cancel = False
         with self._lock:
             task = self.store.get_task(task_id)
             if task is None:
                 return
 
             if isinstance(message, WorkerOutcome):
-                self._handle_outcome(task, message)
-                return
-
-            if task.state == "running" and message.phase in {
+                request_worker_cancel = self._handle_outcome(task, message)
+            elif task.state == "running" and message.phase in {
                 "collecting",
                 "collected",
                 "analyzing",
             }:
                 self._append_event(task.id, message.phase, self._timestamp())
 
-    def _handle_outcome(self, task: TaskRecord, outcome: WorkerOutcome) -> None:
+        if request_worker_cancel:
+            self._request_worker_cancel(task_id)
+
+    def _handle_outcome(self, task: TaskRecord, outcome: WorkerOutcome) -> bool:
         if task.state in {"completed", "partial"}:
             # A Workspace can discard by task ID but does not expose whether
             # this late outcome's staging is still disposable.  Do not guess
             # from a path and risk deleting a published snapshot.
-            return
+            return False
         if task.state in {"failed", "interrupted"}:
             self._cleanup(task.id)
-            return
+            return False
 
         if task.state == "cancelled" or outcome.status == "cancelled":
             self._cleanup(task.id)
@@ -239,11 +241,10 @@ class TaskService:
                 cancelled = self.store.update_task(cancelled)
                 self._append_event(cancelled.id, "cancelled", cancelled.updated_at)
             self._clear_cancel_request(task.id)
-            return
+            return False
 
         if outcome.status in {"completed", "partial"}:
-            self._publish_outcome(task, outcome)
-            return
+            return self._publish_outcome(task, outcome)
 
         failed = self._fail_task(task, self._timestamp(), "Worker reported failure.")
         # WorkerOutcome has no diagnostic or staging fields for failures, so
@@ -251,16 +252,16 @@ class TaskService:
         # task staging; richer failure evidence requires a worker-port change.
         self._cleanup(task.id)
         self._with_preflight(failed)
+        return False
 
-    def _publish_outcome(self, task: TaskRecord, outcome: WorkerOutcome) -> None:
+    def _publish_outcome(self, task: TaskRecord, outcome: WorkerOutcome) -> bool:
         if task.state != "running":
             self._cleanup(task.id)
-            return
+            return False
         # This check is the service commit point: after it, cancellation may
         # observe a completed task, but cannot turn a published snapshot back.
         if self._is_cancel_requested(task.id):
-            self._cancel_before_publish(task)
-            return
+            return self._cancel_before_publish(task)
         if (
             outcome.result is None
             or outcome.staging_dir is None
@@ -274,7 +275,7 @@ class TaskService:
             self._cleanup(task.id)
             self._clear_cancel_request(task.id)
             self._with_preflight(failed)
-            return
+            return False
 
         self._append_event(task.id, "publishing", self._timestamp())
         try:
@@ -296,12 +297,13 @@ class TaskService:
             # Keep the controlled staging tree for a retry.  It may contain
             # raw evidence even though the snapshot was not indexed.
             self._clear_cancel_request(task.id)
-            return
+            return False
 
         completed = self.store.get_task(task.id)
         if completed is not None:
             self._append_event(completed.id, outcome.status, completed.updated_at)
         self._clear_cancel_request(task.id)
+        return False
 
     def _fail_task(
         self,
@@ -379,13 +381,13 @@ class TaskService:
         except Exception:  # noqa: BLE001 - cleanup cannot change the task fact.
             return
 
-    def _cancel_before_publish(self, task: TaskRecord) -> None:
+    def _cancel_before_publish(self, task: TaskRecord) -> bool:
         cancelled = transition_task(task, "cancelled", self._timestamp())
         cancelled = self.store.update_task(cancelled)
         self._append_event(cancelled.id, "cancelled", cancelled.updated_at)
-        self._request_worker_cancel(task.id)
         self._cleanup(task.id)
         self._clear_cancel_request(task.id)
+        return True
 
     def _request_worker_cancel(self, task_id: str) -> bool:
         try:

@@ -965,6 +965,37 @@ def test_task_service_honors_cancellation_requested_before_publish_commit(
     assert workspace.published == []
 
 
+def test_task_service_cancellation_before_publish_does_not_hold_lock_during_cancel(
+    tmp_path: Path,
+) -> None:
+    service, _, worker, workspace = make_service(tmp_path)
+    service._lock = Lock()  # type: ignore[assignment]
+    record = service.submit(service_request())
+    callback = worker.callbacks[record.id]
+    outcome = service_result(workspace, record.id)
+
+    def cancel_with_sync_callback(task_id: str) -> None:
+        callback(ProgressEvent("collecting", task_id))  # type: ignore[operator]
+        worker.cancelled.append(task_id)
+
+    worker.cancel = cancel_with_sync_callback  # type: ignore[method-assign]
+    with service._cancellation_lock:
+        service._cancel_requested.add(record.id)
+
+    publish_thread = Thread(
+        target=lambda: worker.emit(record.id, outcome),
+        daemon=True,
+    )
+    publish_thread.start()
+    publish_thread.join(timeout=2)
+
+    assert not publish_thread.is_alive()
+    assert service.get(record.id).state == "cancelled"
+    assert workspace.published == []
+    assert workspace.discarded == [record.id]
+    assert worker.cancelled == [record.id]
+
+
 def test_task_service_maps_cross_store_active_slot_race_to_active_task_error(
     tmp_path: Path,
 ) -> None:
