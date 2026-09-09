@@ -13,6 +13,7 @@ from repobrief.adapters.desktop.workspace import DesktopWorkspace
 from repobrief.application.desktop.snapshots import (
     SnapshotNotFoundError,
     SnapshotService,
+    _SnapshotWorkspace,
 )
 from tests.test_desktop_workspace import (
     allow_owner_write,
@@ -152,6 +153,11 @@ def test_delete_uses_timestamped_recoverable_trash_name(tmp_path: Path) -> None:
         rf"{re.escape(snapshot_id)}-\d{{8}}T\d{{6}}Z", deleted.location.name
     )
     assert deleted.location.parent == workspace.trash_root
+
+
+def test_snapshot_workspace_protocol_declares_timestamped_trash_operations() -> None:
+    assert hasattr(_SnapshotWorkspace, "move_snapshot_to_timestamped_trash")
+    assert hasattr(_SnapshotWorkspace, "restore_snapshot_from_timestamped_trash")
 
 
 def test_delete_preview_reports_impact_and_delete_moves_snapshot_to_trash(
