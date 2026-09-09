@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import replace
 from pathlib import Path
 from zipfile import ZipFile
@@ -140,6 +141,17 @@ def test_delete_restores_snapshot_when_index_removal_fails(tmp_path: Path) -> No
     assert workspace.snapshot_paths(snapshot_id).root.exists()
     assert list(workspace.trash_root.iterdir()) == []
     service.store.delete_snapshot = original_delete  # type: ignore[method-assign]
+
+
+def test_delete_uses_timestamped_recoverable_trash_name(tmp_path: Path) -> None:
+    service, workspace, snapshot_id = prepared_snapshot(tmp_path)
+
+    deleted = service.delete(snapshot_id)
+
+    assert re.fullmatch(
+        rf"{re.escape(snapshot_id)}-\d{{8}}T\d{{6}}Z", deleted.location.name
+    )
+    assert deleted.location.parent == workspace.trash_root
 
 
 def test_delete_preview_reports_impact_and_delete_moves_snapshot_to_trash(

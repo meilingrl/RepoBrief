@@ -163,11 +163,13 @@ class SnapshotService:
         """Move evidence to recoverable trash, then remove its live index."""
 
         snapshot = self._snapshot(snapshot_id)
-        location = self.workspace.move_snapshot_to_trash(snapshot.id)
+        location = self.workspace.move_snapshot_to_timestamped_trash(snapshot.id)
         try:
             self.store.delete_snapshot(snapshot.id)
         except Exception:
-            self.workspace.restore_snapshot_from_trash(snapshot.id)
+            self.workspace.restore_snapshot_from_timestamped_trash(
+                snapshot.id, location.name
+            )
             raise
         return DeleteResult(
             snapshot.id, recoverable=location.exists(), location=location

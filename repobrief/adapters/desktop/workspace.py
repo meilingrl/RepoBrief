@@ -1287,6 +1287,49 @@ class DesktopWorkspace:
             raise WorkspaceIntegrityError("无法移动快照到回收站") from error
         return destination
 
+    def move_snapshot_to_timestamped_trash(self, snapshot_id: str) -> Path:
+        """Move a snapshot to a uniquely named, recoverable trash entry."""
+
+        snapshot_id = self._validate_id(snapshot_id, "snapshot ID")
+        self._assert_managed_roots()
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        trash_name = f"{snapshot_id}-{timestamp}"
+        source = self.snapshots_root / snapshot_id
+        destination = self.trash_root / trash_name
+        try:
+            with (
+                self._managed_root_fd("snapshots") as snapshots_fd,
+                self._managed_root_fd("trash") as trash_fd,
+            ):
+                source_fd = self._open_directory_at(
+                    snapshots_fd, snapshot_id, "snapshot"
+                )
+                try:
+                    self._require_entry_matches_fd(
+                        snapshots_fd, snapshot_id, source_fd, "snapshot"
+                    )
+                    if _entry_exists_at(trash_fd, trash_name):
+                        raise WorkspaceIntegrityError(
+                            "带时间戳的回收站目标已存在，不覆盖既有快照"
+                        )
+                    self._rename_finalized_tree_no_replace(
+                        source_fd,
+                        source,
+                        destination,
+                        source_parent_fd=snapshots_fd,
+                        destination_parent_fd=trash_fd,
+                        source_name=snapshot_id,
+                        destination_name=trash_name,
+                        require_read_only=False,
+                    )
+                finally:
+                    _close_descriptor_quietly(source_fd)
+        except WorkspaceIntegrityError:
+            raise
+        except OSError as error:
+            raise WorkspaceIntegrityError("无法移动快照到带时间戳的回收站") from error
+        return destination
+
     def restore_snapshot_from_trash(self, snapshot_id: str) -> Path:
         """Restore one just-deleted snapshot from its controlled trash entry."""
 
@@ -1324,6 +1367,56 @@ class DesktopWorkspace:
             raise
         except OSError as error:
             raise WorkspaceIntegrityError("无法从回收站恢复快照") from error
+        return destination
+
+    def restore_snapshot_from_timestamped_trash(
+        self, snapshot_id: str, trash_name: str
+    ) -> Path:
+        """Restore a snapshot from its service-created timestamped trash entry."""
+
+        snapshot_id = self._validate_id(snapshot_id, "snapshot ID")
+        expected_prefix = f"{snapshot_id}-"
+        if (
+            not isinstance(trash_name, str)
+            or not trash_name.startswith(expected_prefix)
+            or not re.fullmatch(
+                rf"{re.escape(expected_prefix)}\d{{8}}T\d{{6}}Z", trash_name
+            )
+        ):
+            raise WorkspaceIntegrityError("回收站快照名称无效")
+        self._assert_managed_roots()
+        source = self.trash_root / trash_name
+        destination = self.snapshots_root / snapshot_id
+        try:
+            with (
+                self._managed_root_fd("snapshots") as snapshots_fd,
+                self._managed_root_fd("trash") as trash_fd,
+            ):
+                source_fd = self._open_directory_at(
+                    trash_fd, trash_name, "trash snapshot"
+                )
+                try:
+                    self._require_entry_matches_fd(
+                        trash_fd, trash_name, source_fd, "trash snapshot"
+                    )
+                    if _entry_exists_at(snapshots_fd, snapshot_id):
+                        raise WorkspaceIntegrityError("快照恢复目标已存在")
+                    self._rename_finalized_tree_no_replace(
+                        source_fd,
+                        source,
+                        destination,
+                        source_parent_fd=trash_fd,
+                        destination_parent_fd=snapshots_fd,
+                        source_name=trash_name,
+                        destination_name=snapshot_id,
+                        require_read_only=False,
+                    )
+                finally:
+                    _close_descriptor_quietly(source_fd)
+        except WorkspaceIntegrityError:
+            raise
+        except OSError as error:
+            raise WorkspaceIntegrityError("无法从带时间戳的回收站恢复快照") from error
         return destination
 
     def _assert_managed_roots(self) -> None:
