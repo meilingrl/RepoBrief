@@ -7,7 +7,7 @@ from inspect import signature
 from multiprocessing import Event, get_context
 from pathlib import Path
 from threading import Event as ThreadEvent
-from threading import Thread
+from threading import Lock, Thread
 from time import monotonic, sleep
 
 import pytest
@@ -717,6 +717,35 @@ def test_task_service_rejects_second_active_task_and_records_preflight(
     assert first.state == "running"
 
 
+def test_task_service_cancel_does_not_hold_service_lock_during_worker_callback(
+    tmp_path: Path,
+) -> None:
+    service, _, worker, workspace = make_service(tmp_path)
+    service._lock = Lock()  # type: ignore[assignment]
+    record = service.submit(service_request())
+    callback = worker.callbacks[record.id]
+
+    def cancel_with_sync_callback(task_id: str) -> None:
+        callback(ProgressEvent("collecting", task_id))  # type: ignore[operator]
+        worker.cancelled.append(task_id)
+
+    worker.cancel = cancel_with_sync_callback  # type: ignore[method-assign]
+    result: list[TaskRecord | None] = []
+    thread = Thread(
+        target=lambda: result.append(service.cancel(record.id)), daemon=True
+    )
+
+    thread.start()
+    thread.join(timeout=2)
+
+    assert not thread.is_alive()
+    assert result[0] is not None
+    assert result[0].state == "cancelled"
+    assert service.get(record.id).state == "cancelled"
+    assert worker.cancelled == [record.id]
+    assert workspace.discarded == [record.id]
+
+
 def test_task_service_records_injected_preflight_observations_without_token(
     tmp_path: Path,
 ) -> None:
@@ -741,6 +770,46 @@ def test_task_service_records_injected_preflight_observations_without_token(
     assert "ghp_secret-token" not in repr(record)
 
 
+@pytest.mark.parametrize(
+    "probe_value",
+    [
+        "Authorization: Bearer ghp_secret-token",
+        "token=secret-token",
+        "Basic dXNlcjpwYXNz",
+        "Cookie: session=secret-cookie",
+        "api_key=secret-api-key",
+        "/Users/meilingluo/private/repo",
+        "host=meilingluo laptop serial=ABC123",
+        object(),
+    ],
+)
+def test_task_service_sanitizes_all_probe_output_before_exposing_preflight(
+    tmp_path: Path,
+    probe_value: object,
+) -> None:
+    observer = RecordingPreflightObserver()
+    service, store, _, _ = make_service(
+        tmp_path,
+        preflight_observer=observer,
+        network_probe=lambda: probe_value,
+        rate_limit_probe=lambda: probe_value,
+    )
+
+    record = service.submit(service_request())
+    validating = next(
+        event for event in store.list_events(record.id) if event.phase == "validating"
+    )
+
+    assert record.preflight.network_status == "unknown"
+    assert record.preflight.rate_limit_status == "unknown"
+    assert observer.records == [record.preflight]
+    assert json.loads(validating.message or "null")["network"] == "unknown"
+    assert json.loads(validating.message or "null")["rate_limit"] == "unknown"
+    if isinstance(probe_value, str):
+        assert probe_value not in (validating.message or "")
+    assert "secret" not in repr(record)
+
+
 def test_task_service_restores_persisted_preflight_without_reading_token(
     tmp_path: Path,
 ) -> None:
@@ -754,9 +823,7 @@ def test_task_service_restores_persisted_preflight_without_reading_token(
 
     created = service.submit(service_request())
     validating = next(
-        event
-        for event in store.list_events(created.id)
-        if event.phase == "validating"
+        event for event in store.list_events(created.id) if event.phase == "validating"
     )
     persisted = json.loads(validating.message or "null")
     restarted, _, _, _ = make_service(tmp_path, store=store, credentials=credentials)

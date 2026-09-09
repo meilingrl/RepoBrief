@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -148,6 +149,8 @@ class TaskService:
             with self._cancellation_lock:
                 self._cancel_requested.add(task_id)
 
+        request_worker_cancel = False
+        cleanup = False
         with self._lock:
             task = self.store.get_task(task_id)
             if task is None:
@@ -159,17 +162,21 @@ class TaskService:
                 "cancelled",
                 "interrupted",
             }:
-                self._cleanup(task_id)
-                self._clear_cancel_request(task_id)
-                return self._with_preflight(task)
+                cleanup = True
+                cancelled = task
+            else:
+                cancelled = transition_task(task, "cancelled", self._timestamp())
+                cancelled = self.store.update_task(cancelled)
+                self._append_event(cancelled.id, "cancelled", cancelled.updated_at)
+                request_worker_cancel = True
+                cleanup = True
 
-            cancelled = transition_task(task, "cancelled", self._timestamp())
-            cancelled = self.store.update_task(cancelled)
-            self._append_event(cancelled.id, "cancelled", cancelled.updated_at)
+        if request_worker_cancel:
             self._request_worker_cancel(task_id)
+        if cleanup:
             self._cleanup(task_id)
-            self._clear_cancel_request(task_id)
-            return self._with_preflight(cancelled)
+        self._clear_cancel_request(task_id)
+        return self._with_preflight(cancelled)
 
     def get(self, task_id: str) -> TaskRecord | None:
         """Return a task and its in-process preflight observation when available."""
@@ -409,9 +416,27 @@ class TaskService:
             observed = probe()
         except Exception:  # noqa: BLE001 - an unavailable probe is unknown.
             return "unknown"
-        if observed is None:
+        if not isinstance(observed, str) or not observed:
             return "unknown"
-        return str(observed)[:200]
+        if TaskService._unsafe_probe_output(observed):
+            return "unknown"
+        return observed[:200]
+
+    @staticmethod
+    def _unsafe_probe_output(value: str) -> bool:
+        return bool(
+            value.startswith("/")
+            or re.search(
+                r"(?:authorization\s*:\s*(?:bearer|basic)\b|\b(?:bearer|basic)\s+\S+|"
+                r"\b(?:token|api[_ -]?key|cookie|session|password|passwd)\s*[:=]|"
+                r"(?:^|\s)/(?:Users|home|private|var|tmp)/|"
+                r"\b(?:hostname|host|serial(?:\s+number)?|machine(?:\s+id)?|device(?:\s+id)?|"
+                r"mac(?:\s+address)?|uuid)\s*[:=]?)",
+                value,
+                re.IGNORECASE,
+            )
+            or re.match(r"^[A-Za-z]:[\\/]", value)
+        )
 
     @classmethod
     def _network_status(cls, probe: Callable[[], Any] | None) -> str:
