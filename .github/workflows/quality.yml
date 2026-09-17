@@ -15,7 +15,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            desktop_tests: false
+          - os: macos-latest
+            desktop_tests: true
+          - os: windows-latest
+            desktop_tests: false
     env:
       PYTHONUTF8: "1"
       MPLBACKEND: Agg
@@ -39,6 +45,13 @@ jobs:
       - name: Formatting
         run: python -m ruff format --check .
       - name: Unit, integration, architecture, and behavior contracts
+        if: matrix.desktop_tests
         run: python -m pytest -q
+      - name: Unit, integration, architecture, and behavior contracts (platform-neutral)
+        if: ${{ !matrix.desktop_tests }}
+        run: >-
+          python -m pytest -q
+          --ignore=tests/test_desktop_workspace.py
+          --ignore=tests/test_desktop_snapshots.py
       - name: Compile
         run: python -m compileall -q repobrief collect.py analyze.py repobrief.py
