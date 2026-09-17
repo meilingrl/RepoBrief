@@ -127,9 +127,12 @@ def test_transition_allows_running_to_partial_but_never_cancelled_to_completed()
     with pytest.raises(TaskTransitionError):
         transition_task(cancelled, "completed", NOW)
 
+
 def test_task_request_rejects_range_longer_than_24_calendar_months():
     with pytest.raises(InputError, match="24"):
-        TaskRequest.from_input("owner/repo", from_date="2024-01-01", to_date="2026-01-02")
+        TaskRequest.from_input(
+            "owner/repo", from_date="2024-01-01", to_date="2026-01-02"
+        )
 ```
 
 - [ ] **Step 2: Run the focused tests to verify they fail**
@@ -143,13 +146,26 @@ Expected: FAIL with `ModuleNotFoundError: repobrief.application.desktop.models`.
 Define literals exactly as follows; `TaskRecord.id` and `SnapshotRecord.id` use generated UUID strings, never client-selected paths.
 
 ```python
-TaskState = Literal["validating", "running", "completed", "partial", "failed", "cancelled", "interrupted"]
-TERMINAL_STATES = frozenset({"completed", "partial", "failed", "cancelled", "interrupted"})
+TaskState = Literal[
+    "validating",
+    "running",
+    "completed",
+    "partial",
+    "failed",
+    "cancelled",
+    "interrupted",
+]
+TERMINAL_STATES = frozenset(
+    {"completed", "partial", "failed", "cancelled", "interrupted"}
+)
 ALLOWED_TRANSITIONS = {
     "validating": {"running", "failed", "cancelled", "interrupted"},
     "running": {"completed", "partial", "failed", "cancelled", "interrupted"},
-    "completed": set(), "partial": set(), "failed": set(),
-    "cancelled": set(), "interrupted": set(),
+    "completed": set(),
+    "partial": set(),
+    "failed": set(),
+    "cancelled": set(),
+    "interrupted": set(),
 }
 ```
 
@@ -189,9 +205,12 @@ def test_publish_requires_hashes_then_atomically_exposes_immutable_snapshot(tmp_
     assert workspace.verify_snapshot(snapshot.id).verified is True
     assert not staging.exists()
 
+
 def test_workspace_rejects_a_manifest_path_that_escapes_snapshot(tmp_path):
     with pytest.raises(WorkspaceIntegrityError):
-        DesktopWorkspace(tmp_path).publish_snapshot("task-1", tmp_path, {"files": [{"path": "../x"}]})
+        DesktopWorkspace(tmp_path).publish_snapshot(
+            "task-1", tmp_path, {"files": [{"path": "../x"}]}
+        )
 ```
 
 - [ ] **Step 2: Run the tests to verify they fail**
@@ -205,12 +224,16 @@ Expected: FAIL with `ModuleNotFoundError: repobrief.adapters.desktop.workspace`.
 Use only descendants of `root/{staging,snapshots,exports,trash}`. Construct all filenames from opaque IDs and validated relative paths. Copy or move existing raw, processed, output artifacts into one staging directory, calculate SHA-256 for every exported evidence file, write `snapshot-manifest.json`, verify it, then `os.replace(staging, snapshots/<snapshot-id>)`. Include `repository`, `branch`, UTC bounds, collected timestamp, dataset completeness, original raw hashes, `ANALYZER_VERSION`, raw manifest schema version, desktop manifest version, app version, actual budget, and triggered limits.
 
 ```python
-def publish_snapshot(self, task_id: str, staging: Path, manifest: dict[str, object]) -> SnapshotRecord:
+def publish_snapshot(
+    self, task_id: str, staging: Path, manifest: dict[str, object]
+) -> SnapshotRecord:
     self._validate_manifest_paths_and_hashes(staging, manifest)
     snapshot_id = uuid4().hex
     final = self.snapshots_root / snapshot_id
     os.replace(staging, final)
-    return SnapshotRecord(id=snapshot_id, task_id=task_id, verified=True, created_at=utc_now())
+    return SnapshotRecord(
+        id=snapshot_id, task_id=task_id, verified=True, created_at=utc_now()
+    )
 ```
 
 Update existing generated metadata only by adding fields; do not change the meanings or hashes of legacy raw artifacts. Document the exact workspace tree, verification behavior, export contents, and recoverable delete semantics.
@@ -316,7 +339,9 @@ Run one worker at a time in a dedicated child process; all communication uses ty
 
 ```python
 class Worker(Protocol):
-    def start(self, task: TaskRecord, on_event: Callable[[TaskEvent], None]) -> None: ...
+    def start(
+        self, task: TaskRecord, on_event: Callable[[TaskEvent], None]
+    ) -> None: ...
     def cancel(self, task_id: str) -> None: ...
 ```
 
@@ -369,7 +394,9 @@ if outcome.cancelled or task.state == "cancelled":
     self.workspace.discard_staging(task.id)
     return self.store.update_task(transition_task(task, "cancelled", now))
 if outcome.status in {"complete", "partial"}:
-    snapshot = self.workspace.publish_snapshot(task.id, outcome.staging_dir, outcome.manifest)
+    snapshot = self.workspace.publish_snapshot(
+        task.id, outcome.staging_dir, outcome.manifest
+    )
     return self.store.complete_with_snapshot(task.id, outcome.status, snapshot)
 ```
 
@@ -403,6 +430,7 @@ def test_export_contains_evidence_only_and_never_machine_or_token_values(service
     names = zipfile.ZipFile(archive).namelist()
     assert "snapshot-manifest.json" in names
     assert all("/Users/" not in name and "diagnostic" not in name for name in names)
+
 
 def test_delete_preview_precedes_recoverable_delete(service):
     preview = service.delete_preview("snapshot-1")
@@ -490,7 +518,11 @@ git commit -m "feat: add keychain-backed desktop settings"
 def test_api_rejects_missing_session_bad_host_and_unknown_snapshot(client):
     assert client.get("/api/v1/health").status_code == 401
     assert client.get("/api/v1/health", headers=auth("wrong")).status_code == 403
-    assert client.get("/api/v1/snapshots/../../etc/passwd", headers=auth()).status_code == 404
+    assert (
+        client.get("/api/v1/snapshots/../../etc/passwd", headers=auth()).status_code
+        == 404
+    )
+
 
 def test_task_events_are_sse_with_real_sequence_values(client, services):
     task = services.tasks.submit(request())
@@ -511,7 +543,9 @@ Require `X-RepoBrief-Session` with `secrets.compare_digest`; only accept loopbac
 
 ```python
 @router.post("/tasks", response_model=TaskResponse, status_code=202)
-def create_task(payload: CreateTaskRequest, service: TaskService = Depends(task_service)) -> TaskResponse:
+def create_task(
+    payload: CreateTaskRequest, service: TaskService = Depends(task_service)
+) -> TaskResponse:
     return TaskResponse.from_record(service.submit(payload.to_application_request()))
 ```
 

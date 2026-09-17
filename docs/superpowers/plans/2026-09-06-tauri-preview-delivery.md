@@ -300,7 +300,13 @@ git commit -m "feat: add constrained desktop file and link actions"
 
 ```python
 def test_packaged_sidecar_starts_and_reports_loopback_readiness(tmp_path):
-    result = subprocess.run([str(packaged_sidecar()), "--port", "0", "--workspace", str(tmp_path)], env=session_env(), capture_output=True, text=True, timeout=20)
+    result = subprocess.run(
+        [str(packaged_sidecar()), "--port", "0", "--workspace", str(tmp_path)],
+        env=session_env(),
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
     ready = json.loads(result.stdout.splitlines()[0])
     assert ready["host"] == "127.0.0.1"
 ```
@@ -429,7 +435,17 @@ git commit -m "docs: add desktop preview disclosures"
 ```python
 def test_benchmark_record_has_machine_scope_measurements_and_frozen_limits():
     record = read("docs/preview/BENCHMARKS.md")
-    for heading in ["Apple Silicon", "8 GB", "启动", "历史打开", "取消", "峰值内存", "磁盘", "任务时间", "冻结限制"]:
+    for heading in [
+        "Apple Silicon",
+        "8 GB",
+        "启动",
+        "历史打开",
+        "取消",
+        "峰值内存",
+        "磁盘",
+        "任务时间",
+        "冻结限制",
+    ]:
         assert heading in record
 ```
 
