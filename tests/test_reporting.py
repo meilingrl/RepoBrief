@@ -2,7 +2,11 @@
 
 from pathlib import Path
 
-from analyze import generate_charts, relative_markdown_link, scalar_metric_text
+from repobrief.adapters.rendering.charts import generate_charts
+from repobrief.adapters.rendering.markdown import (
+    relative_markdown_link,
+    scalar_metric_text,
+)
 
 
 def chart_metrics(

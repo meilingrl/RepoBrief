@@ -5,12 +5,9 @@ from datetime import datetime, timezone
 import pytest
 import requests
 
-from collect import (
-    GitHubClient,
-    RequestFailure,
-    extract_next_url,
-    fetch_pages,
-)
+from repobrief.adapters.github.client import GitHubClient, extract_next_url
+from repobrief.adapters.github.pagination import fetch_pages
+from repobrief.domain.errors import RequestFailure
 from tests.http_fakes import FakeResponse, QueueClient, QueueSession, api_result
 
 API_URL = "https://api.github.com/repos/octocat/Hello-World/issues"
@@ -100,6 +97,27 @@ def test_rate_limit_over_sixty_seconds_does_not_sleep() -> None:
 
     assert caught.value.category == "rate_limit_wait_too_long"
     assert delays == []
+
+
+def test_rate_limited_response_keeps_classification_without_persisting_ip_detail() -> (
+    None
+):
+    delays: list[float] = []
+    session = QueueSession(
+        [
+            FakeResponse(403, {"message": "API rate limit exceeded for 192.0.2.1"})
+            for _ in range(4)
+        ]
+    )
+    client = GitHubClient(session=session, sleep_func=delays.append)
+
+    with pytest.raises(RequestFailure) as caught:
+        client.request_json(API_URL)
+
+    assert caught.value.category == "rate_limited"
+    assert caught.value.message == "GitHub API returned HTTP 403"
+    assert "192.0.2.1" not in caught.value.message
+    assert delays == [1.0, 2.0, 4.0]
 
 
 def test_plain_forbidden_response_is_not_retried() -> None:

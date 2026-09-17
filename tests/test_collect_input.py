@@ -5,13 +5,13 @@ from datetime import date, datetime, timezone
 
 import pytest
 
-from collect import (
-    InputError,
+from repobrief.cli.collect import positive_integer
+from repobrief.domain.collection_rules import (
     parse_repository,
-    positive_integer,
     resolve_date_range,
     subtract_calendar_months,
 )
+from repobrief.domain.errors import InputError
 
 
 @pytest.mark.parametrize(
