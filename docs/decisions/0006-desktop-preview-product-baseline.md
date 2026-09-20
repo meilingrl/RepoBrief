@@ -5,6 +5,10 @@
 - 前置决策：ADR-0003、ADR-0004、ADR-0005
 - 规格：[`docs/superpowers/specs/2026-09-06-desktop-preview-design.md`](../superpowers/specs/2026-09-06-desktop-preview-design.md)
 
+> 适用范围：本文保留完整受邀预览的产品与安全基线。当前内部增量比本决策描述的完整
+> 预览更窄，状态和近期范围以 `docs/next-iteration.md` 为准；未实施条款仍是未来预览
+> 门槛，不应写成当前能力。
+
 ## 决策
 
 1. RepoBrief 首批图形产品是 macOS Apple Silicon 的本地桌面应用，不是浏览器扩展；

@@ -1,6 +1,14 @@
 # Desktop Backend Foundation Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **Historical plan, not a current checklist.** Tasks 1–7 have corresponding baseline
+> implementations, while settings/Keychain, FastAPI, sidecar startup and OpenAPI remain
+> unimplemented. Current facts and the next vertical increment are maintained in
+> `docs/next-iteration.md`. Reuse the safety and data constraints below when relevant, but
+> re-scope work around an independently usable increment instead of executing every remaining
+> task or file list in order.
+>
+> The original checkboxes, task order and commit commands below are retained as historical
+> evidence. Do not execute them without a newly approved, vertically scoped implementation plan.
 
 **Goal:** Build the local FastAPI, durable task/snapshot services, and evidence workspace that turn the existing synchronous `ReportService` into one safe, auditable desktop-analysis backend.
 
@@ -463,43 +471,74 @@ git commit -m "feat: add snapshot verification export and recovery delete"
 
 ### Task 8: Implement settings and macOS Keychain-backed optional token status
 
+> **Historical illustration only; do not execute this Task 8 directly.** The file list, fixture
+> names, helper methods, test bodies, commands and expected failures below were planning sketches,
+> not executable tests against the current baseline. In particular, `settings`,
+> `store.dump_for_test()`, `valid_workspace()` and `tests/test_desktop_settings.py` are illustrative
+> names and may not exist or match the current ports. Any future settings increment must first
+> inspect the current code and rewrite these tests in a newly approved vertical plan. Preserve the
+> credential-isolation, canonical-workspace and production-source secret-scan requirements; do not
+> copy, paste or run the snippets below as acceptance evidence.
+
 **Files:**
 - Create: `repobrief/application/desktop/settings.py`, `repobrief/adapters/desktop/keychain.py`
-- Modify: `tests/test_desktop_tasks.py`
+- Create: `tests/test_desktop_settings.py`
+- Modify: `repobrief/application/desktop/ports.py`, `repobrief/adapters/desktop/sqlite_store.py`, `tests/test_architecture.py`
 
 **Interfaces:**
 - Produces: `SettingsService.get()`, `set_workspace(root)`, `token_status()`, `set_token(token)`, `remove_token()`.
-- Consumes: non-secret SQLite settings and `CredentialStore` protocol.
+- Produces: a non-secret `SettingsStore` port with explicit `get_setting` / `set_setting`
+  operations, plus a writable credential port with `github_token`, `token_configured`,
+  `set_github_token`, and `remove_github_token`.
+- Consumes: SQLite settings through the port and macOS Keychain through the credential adapter;
+  it does not reach into `SqliteTaskStore` internals or assume the current read-only
+  `CredentialStore` protocol can write.
 
-- [ ] **Step 1: Write failing credential-isolation tests**
+- [ ] **Step 1: Historical pseudocode for credential-isolation tests**
+
+The following fragment illustrates intended assertions only; it is not a complete runnable test:
 
 ```python
 def test_token_status_never_returns_token_or_persists_it_in_sqlite(settings, store):
     settings.set_token("secret-value")
     assert settings.token_status().configured is True
     assert "secret-value" not in store.dump_for_test()
+
+
+def test_workspace_setting_round_trips_only_a_validated_canonical_root(settings):
+    saved = settings.set_workspace(valid_workspace())
+    assert settings.get().workspace == saved
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [ ] **Step 2: Historical red-test command example**
 
-Run: `python -m pytest tests/test_desktop_tasks.py::test_token_status_never_returns_token_or_persists_it_in_sqlite -q`
+Do not run directly: `python -m pytest tests/test_desktop_settings.py -q`
 
-Expected: FAIL because settings/credential ports are absent.
+Historical expected result: FAIL because writable settings and credential ports were absent from
+the plan's assumed baseline.
 
 - [ ] **Step 3: Implement credential and workspace setting boundaries**
 
-Use service name `com.repobrief.desktop-preview` and account name `github-public-read-token` in the Keychain adapter. The API returns only `{configured: bool}`. Validate a selected workspace is writable and not inside the application bundle before storing its canonical root in SQLite. When changing workspace, copy neither old snapshots nor credentials; show the old root as history-only until explicitly opened.
+First define the missing port methods and implement their SQLite/Keychain adapters. Use service
+name `com.repobrief.desktop-preview` and account name `github-public-read-token` in the Keychain
+adapter. The application service returns only `{configured: bool}`, never the token. Validate a
+selected workspace is writable, uses the supported controlled-workspace filesystem semantics, and
+is not inside the application bundle before storing its canonical root in SQLite. When changing
+workspace, copy neither old snapshots nor credentials; show the old root as history-only until
+explicitly opened.
 
-- [ ] **Step 4: Run isolation checks**
+- [ ] **Step 4: Historical isolation-command example**
 
-Run: `python -m pytest tests/test_desktop_tasks.py -q && rg -n "secret-value" . -g '!**/.git/**'`
+Do not run directly: `python -m pytest tests/test_desktop_settings.py tests/test_desktop_tasks.py tests/test_architecture.py -q && ! rg -n "secret-value" repobrief -g '*.py'`
 
-Expected: tests PASS; ripgrep output contains only the test source, never SQLite fixtures or runtime code.
+Historical intended result: tests PASS and the production-source scan has no match. A future plan
+must select real current test paths and production source roots. It must not scan the whole
+repository for the fixture literal, because that makes the check match its own test source.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add repobrief/application/desktop/settings.py repobrief/adapters/desktop/keychain.py tests/test_desktop_tasks.py
+git add repobrief/application/desktop/settings.py repobrief/application/desktop/ports.py repobrief/adapters/desktop/keychain.py repobrief/adapters/desktop/sqlite_store.py tests/test_desktop_settings.py tests/test_architecture.py
 git commit -m "feat: add keychain-backed desktop settings"
 ```
 

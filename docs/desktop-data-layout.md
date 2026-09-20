@@ -1,13 +1,18 @@
 # Desktop Data Layout
 
+> Current implementation contract for the controlled desktop evidence workspace.
+> Product status and near-term scope are maintained in `docs/next-iteration.md`.
+
 `DesktopWorkspace(root)` owns exactly four directories below the caller-selected root:
 
 ```text
 root/
 ├── staging/<opaque-task-id>/
 ├── snapshots/<opaque-snapshot-id>/
-├── exports/<opaque-snapshot-id>/
-└── trash/<opaque-snapshot-id>/
+├── exports/
+│   ├── <opaque-snapshot-id>/
+│   └── <opaque-snapshot-id>-<random-id>.zip
+└── trash/<opaque-snapshot-id>-<UTC timestamp>/
 ```
 
 The workspace root and each managed child must be an ordinary directory, not a
@@ -71,9 +76,9 @@ escaping are rejected because their physical bytes are not the canonical
 encoding. JSON objects with duplicate keys at any depth, non-standard numeric
 constants, and non-finite numeric values are invalid.
 
-Task 3 directory export contains `snapshot-manifest.json` plus every and only
-the evidence files declared by that manifest. Export reads those entries and
-creates all destination directories and files through checked no-follow
+The controlled directory export contains `snapshot-manifest.json` plus every
+and only the evidence files declared by that manifest. Export reads those
+entries and creates all destination directories and files through checked no-follow
 descriptors, checks hashes while copying, verifies the completed temporary
 export, recursively finalizes the temporary tree read-only, and performs one
 more descriptor-based manifest, inventory, and evidence verification immediately
@@ -83,8 +88,11 @@ pinned descriptors. A successful rename is the export commit point and its path
 is returned without a post-commit rollback. It excludes
 database rows, application or diagnostic logs, workspace roots, unrelated
 files, authorization headers, credentials, tokens, machine identifiers, and
-absolute machine paths. ZIP archive packaging is deferred to Task 7 and is not
-part of this directory-export contract.
+absolute machine paths. `export_snapshot_archive(id)` builds a ZIP only from
+that verified controlled export, rechecks the allowed inventory, and atomically
+places the archive under `exports` without accepting a caller-provided path.
 
-`move_snapshot_to_trash(id)` uses an atomic no-replace move into `trash`;
-deletion is recoverable and never recursively deletes a caller-provided path.
+`move_snapshot_to_timestamped_trash(id)` uses an atomic no-replace move into
+`trash`; deletion is recoverable and never recursively deletes a caller-provided
+path. If removing the SQLite index fails, the snapshot service restores that
+exact timestamped entry instead of guessing a path.

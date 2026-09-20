@@ -5,7 +5,9 @@
 桌面两种交付方向；桌面外壳已确定为 **Tauri 2**，见
 [ADR-0005](decisions/0005-tauri-desktop-shell.md)；首批为 Apple Silicon macOS 本地受邀
 预览，见 [ADR-0006](decisions/0006-desktop-preview-product-baseline.md)。在线部署仍未确认。
-以下保留选型依据与备选比较；本次确认不代表已经安装前端依赖或实现 UI。
+以下保留选型依据与备选比较；本次确认不代表已经安装前端依赖或实现 UI。当前代码
+已包含部分桌面后端基础，但 FastAPI 路由、React、Tauri 和安装包仍未实现，详见
+[当前状态与下一迭代](next-iteration.md)。
 
 ## 已确认的技术主线
 
