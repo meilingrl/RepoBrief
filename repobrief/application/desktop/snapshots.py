@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
@@ -32,6 +32,12 @@ class _SnapshotWorkspace(Protocol):
 
     def read_snapshot_manifest(self, snapshot_id: str) -> dict[str, Any]: ...
 
+    def read_snapshot_report(self, snapshot_id: str) -> str: ...
+
+    def read_snapshot_report_artifact(
+        self, snapshot_id: str, reference: str
+    ) -> tuple[str, bytes]: ...
+
     def export_snapshot_archive(self, snapshot_id: str) -> Path: ...
 
     def snapshot_usage(self, snapshot_id: str) -> Any: ...
@@ -49,6 +55,28 @@ class SnapshotNotFoundError(LookupError):
 
 class SnapshotIntegrityError(ValueError):
     """Raised when an operation requires verified evidence."""
+
+
+class SnapshotArtifactNotFoundError(LookupError):
+    """Raised when a report does not declare the requested artifact."""
+
+
+@dataclass(frozen=True)
+class SnapshotReport:
+    """A verified snapshot report without exposing controlled filesystem paths."""
+
+    snapshot_id: str
+    integrity: Literal["verified"]
+    markdown: str
+
+
+@dataclass(frozen=True)
+class SnapshotArtifact:
+    """One verified report-linked artifact without filesystem paths."""
+
+    snapshot_id: str
+    path: str
+    content: bytes = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -149,6 +177,40 @@ class SnapshotService:
                 f"快照校验状态为 {inspection.status}: {snapshot.id}"
             )
         return self.workspace.export_snapshot_archive(snapshot.id)
+
+    def report(self, snapshot_id: str) -> SnapshotReport:
+        """Return Markdown only after the immutable snapshot verifies."""
+
+        snapshot = self._snapshot(snapshot_id)
+        inspection = self.verify(snapshot.id)
+        if inspection.status != "verified":
+            raise SnapshotIntegrityError(
+                f"快照校验状态为 {inspection.status}: {snapshot.id}"
+            )
+        try:
+            markdown = self.workspace.read_snapshot_report(snapshot.id)
+        except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
+            raise SnapshotIntegrityError("无法安全读取事实报告") from error
+        return SnapshotReport(snapshot.id, "verified", markdown)
+
+    def report_artifact(self, snapshot_id: str, reference: str) -> SnapshotArtifact:
+        """Read one verified artifact linked from the snapshot's fact report."""
+
+        snapshot = self._snapshot(snapshot_id)
+        inspection = self.verify(snapshot.id)
+        if inspection.status != "verified":
+            raise SnapshotIntegrityError(
+                f"快照校验状态为 {inspection.status}: {snapshot.id}"
+            )
+        try:
+            path, content = self.workspace.read_snapshot_report_artifact(
+                snapshot.id, reference
+            )
+        except FileNotFoundError as error:
+            raise SnapshotArtifactNotFoundError("report artifact not found") from error
+        except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
+            raise SnapshotIntegrityError("无法安全读取报告产物") from error
+        return SnapshotArtifact(snapshot.id, path, content)
 
     def delete_preview(self, snapshot_id: str) -> DeletePreview:
         """Calculate deletion impact before moving any evidence."""

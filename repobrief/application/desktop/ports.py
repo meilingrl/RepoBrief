@@ -26,6 +26,7 @@ class WorkerOutcome:
     result: ReportResult | None = field(default=None, repr=False)
     staging_dir: Path | None = field(default=None, repr=False)
     manifest: Mapping[str, object] | None = field(default=None, repr=False)
+    diagnostic: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         success = self.status in {"completed", "partial"}
@@ -41,6 +42,10 @@ class WorkerOutcome:
             raise ValueError(
                 "failed and cancelled outcomes cannot retain report evidence"
             )
+        if self.diagnostic is not None and not isinstance(self.diagnostic, str):
+            raise ValueError("worker diagnostic must be text")
+        if success and self.diagnostic is not None:
+            raise ValueError("successful worker outcomes cannot retain diagnostics")
 
 
 WorkerMessage: TypeAlias = ProgressEvent | WorkerOutcome
@@ -108,6 +113,8 @@ class Worker(Protocol):
     def start(self, task: TaskRecord, callback: WorkerCallback) -> None: ...
 
     def cancel(self, task_id: str) -> None: ...
+
+    def close(self) -> None: ...
 
 
 class CredentialStore(Protocol):

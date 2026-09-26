@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -13,6 +12,7 @@ from threading import RLock
 from typing import Literal
 from uuid import UUID, uuid4
 
+from repobrief.application.desktop.diagnostics import safe_diagnostic
 from repobrief.application.desktop.models import (
     SnapshotRecord,
     TaskEvent,
@@ -47,37 +47,8 @@ _TASK_PHASES = (
     "cancelled",
     "interrupted",
 )
-_TOKEN_PATTERN = re.compile(
-    r"""(?ix)
-    \b(?:authorization\s*:\s*(?:bearer|token|basic)\s+|
-       (?:bearer|token|password|api[_-]?key|access[_-]?token|github[_-]?token)\s*[=:]\s*)
-    [^\s,;]+|
-    \b(?:gh[pousr]_[A-Za-z0-9_\-]+|github_pat_[A-Za-z0-9_\-]+)\b
-    """
-)
-_ABSOLUTE_PATH_PATTERN = re.compile(r"(?<![:\w])/(?!/)[^\s,;:)\]}'\"]+")
-_MACHINE_PATTERN = re.compile(
-    r"(?ix)\b(?:hostname|host|machine(?:[-_ ]?id)?|device(?:[-_ ]?id)?)"
-    r"\s*[=:]\s*[^\s,;]+"
-)
-
-
 class SqliteTaskStoreError(RuntimeError):
     """Raised when persisted desktop task data is malformed or inconsistent."""
-
-
-def safe_diagnostic(value: str | None) -> str | None:
-    """Return a bounded diagnostic summary without credentials or local identifiers."""
-
-    if value is None:
-        return None
-    if not isinstance(value, str):
-        raise InputError("诊断信息必须是文本")
-    redacted = _TOKEN_PATTERN.sub("[redacted]", value)
-    redacted = _ABSOLUTE_PATH_PATTERN.sub("[redacted]", redacted)
-    redacted = _MACHINE_PATTERN.sub("[redacted]", redacted)
-    redacted = redacted.strip()[:500]
-    return redacted or "[redacted]"
 
 
 class SqliteTaskStore:

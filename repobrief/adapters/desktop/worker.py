@@ -13,6 +13,7 @@ from queue import Empty
 from threading import RLock, Thread
 from typing import Any, TypeAlias
 
+from repobrief.application.desktop.diagnostics import safe_diagnostic
 from repobrief.application.desktop.models import TaskRecord
 from repobrief.application.desktop.ports import (
     WorkerCallback,
@@ -35,11 +36,16 @@ class _ProcessOutcome:
 
     status: WorkerOutcomeStatus
     result: ReportResult | None = None
+    diagnostic: str | None = None
 
     def __post_init__(self) -> None:
         success = self.status in {"completed", "partial"}
         if success != (self.result is not None):
             raise ValueError("process outcome result must match terminal status")
+        if self.diagnostic is not None and not isinstance(self.diagnostic, str):
+            raise ValueError("process outcome diagnostic must be text")
+        if success and self.diagnostic is not None:
+            raise ValueError("successful process outcomes cannot retain diagnostics")
 
 
 _ProcessMessage: TypeAlias = ProgressEvent | _ProcessOutcome
@@ -74,8 +80,8 @@ def _run_report_process(
         )
     except ReportCancelled:
         messages.put(_ProcessOutcome("cancelled"))
-    except Exception:  # noqa: BLE001 - process failures become a safe terminal fact.
-        messages.put(_ProcessOutcome("failed"))
+    except Exception as error:  # noqa: BLE001 - process failures become safe facts.
+        messages.put(_ProcessOutcome("failed", diagnostic=safe_diagnostic(str(error))))
     else:
         if cancelled.is_set():
             messages.put(_ProcessOutcome("cancelled"))
@@ -145,6 +151,32 @@ class DesktopWorker:
             active.cancellation_requested = True
             active.cancelled.set()
 
+    def close(self) -> None:
+        """Stop the active child before the desktop sidecar releases its workspace."""
+
+        with self._lock:
+            active = self._active
+            if active is None:
+                return
+            active.cancellation_requested = True
+            active.cancelled.set()
+
+        active.process.join(timeout=2)
+        if active.process.is_alive():
+            active.process.terminate()
+            active.process.join(timeout=5)
+        if active.process.is_alive():
+            active.process.kill()
+            active.process.join(timeout=5)
+        try:
+            active.messages.close()
+            active.messages.join_thread()
+        except (OSError, ValueError):
+            pass
+        with self._lock:
+            if self._active is active:
+                self._active = None
+
     def _forward_messages(
         self, active: _ActiveWorker, callback: WorkerCallback
     ) -> None:
@@ -183,7 +215,10 @@ class DesktopWorker:
                 terminal_outcome = WorkerOutcome("cancelled")
             elif process_outcome.status not in {"completed", "partial"}:
                 self._active = None
-                terminal_outcome = WorkerOutcome(process_outcome.status)
+                terminal_outcome = WorkerOutcome(
+                    process_outcome.status,
+                    diagnostic=process_outcome.diagnostic,
+                )
 
         if terminal_outcome is not None:
             self._notify(callback, terminal_outcome)

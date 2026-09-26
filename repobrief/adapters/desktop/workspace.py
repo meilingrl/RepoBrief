@@ -1003,12 +1003,155 @@ class DesktopWorkspace:
         except (WorkspaceIntegrityError, OSError, UnicodeError, json.JSONDecodeError):
             raise WorkspaceIntegrityError("无法安全读取快照 manifest") from None
 
+    def read_snapshot_report(self, snapshot_id: str) -> str:
+        """Read the sole declared Markdown report from a verified snapshot."""
+
+        snapshot_id = self._validate_id(snapshot_id, "snapshot ID")
+        self._assert_managed_roots()
+        try:
+            with self._managed_root_fd("snapshots") as snapshots_fd:
+                snapshot_fd = self._open_directory_at(
+                    snapshots_fd, snapshot_id, "snapshot"
+                )
+                try:
+                    self._require_entry_matches_fd(
+                        snapshots_fd, snapshot_id, snapshot_fd, "snapshot"
+                    )
+                    manifest, manifest_bytes = self._read_manifest_fd(snapshot_fd)
+                    verification = self._verify_directory_fd(
+                        snapshot_fd,
+                        manifest,
+                        expected_snapshot_id=snapshot_id,
+                        manifest_bytes=manifest_bytes,
+                    )
+                    if not verification.verified:
+                        raise WorkspaceIntegrityError("不能读取未通过校验的快照")
+                    report_relative = self._report_path_from_manifest(manifest)
+                    report = self._read_relative_bytes_fd(
+                        snapshot_fd, report_relative
+                    )
+                    expected_hash = self._manifest_file_hash(manifest, report_relative)
+                    if hashlib.sha256(report).hexdigest() != expected_hash:
+                        raise WorkspaceIntegrityError("事实报告哈希不匹配")
+                    self._require_entry_matches_fd(
+                        snapshots_fd, snapshot_id, snapshot_fd, "snapshot"
+                    )
+                    return report.decode("utf-8")
+                finally:
+                    _close_descriptor_quietly(snapshot_fd)
+        except (WorkspaceIntegrityError, OSError, UnicodeError, json.JSONDecodeError):
+            raise WorkspaceIntegrityError("无法安全读取事实报告") from None
+
+    def read_snapshot_report_artifact(
+        self, snapshot_id: str, reference: str
+    ) -> tuple[str, bytes]:
+        """Read a verified report-relative image or traceability artifact only."""
+
+        snapshot_id = self._validate_id(snapshot_id, "snapshot ID")
+        self._assert_managed_roots()
+        try:
+            with self._managed_root_fd("snapshots") as snapshots_fd:
+                snapshot_fd = self._open_directory_at(
+                    snapshots_fd, snapshot_id, "snapshot"
+                )
+                try:
+                    self._require_entry_matches_fd(
+                        snapshots_fd, snapshot_id, snapshot_fd, "snapshot"
+                    )
+                    manifest, manifest_bytes = self._read_manifest_fd(snapshot_fd)
+                    verification = self._verify_directory_fd(
+                        snapshot_fd,
+                        manifest,
+                        expected_snapshot_id=snapshot_id,
+                        manifest_bytes=manifest_bytes,
+                    )
+                    if not verification.verified:
+                        raise WorkspaceIntegrityError("不能读取未通过校验的快照")
+                    report_relative = self._report_path_from_manifest(manifest)
+                    artifact_relative = self._resolve_report_reference(
+                        report_relative, reference
+                    )
+                    if not artifact_relative.startswith(("output/", "processed/")):
+                        raise FileNotFoundError("report artifact not found")
+                    expected_hash = self._manifest_file_hash(
+                        manifest, artifact_relative
+                    )
+                    content = self._read_relative_bytes_fd(
+                        snapshot_fd, artifact_relative
+                    )
+                    if hashlib.sha256(content).hexdigest() != expected_hash:
+                        raise WorkspaceIntegrityError("报告产物哈希不匹配")
+                    self._require_entry_matches_fd(
+                        snapshots_fd, snapshot_id, snapshot_fd, "snapshot"
+                    )
+                    return artifact_relative, content
+                finally:
+                    _close_descriptor_quietly(snapshot_fd)
+        except FileNotFoundError:
+            raise
+        except (WorkspaceIntegrityError, OSError, UnicodeError, json.JSONDecodeError):
+            raise WorkspaceIntegrityError("无法安全读取报告产物") from None
+
     def snapshot_paths(self, snapshot_id: str) -> SnapshotPaths:
         """Return paths derived only from a validated opaque snapshot ID."""
 
         snapshot_id = self._validate_id(snapshot_id, "snapshot ID")
         root = self.snapshots_root / snapshot_id
         return SnapshotPaths(snapshot_id, root, root / _MANIFEST_NAME)
+
+    @staticmethod
+    def _report_path_from_manifest(manifest: dict[str, Any]) -> str:
+        report_paths = [
+            item["path"]
+            for item in manifest["files"]
+            if isinstance(item, dict)
+            and isinstance(item.get("path"), str)
+            and item["path"].startswith("output/")
+            and item["path"].endswith("/report.md")
+        ]
+        if len(report_paths) != 1:
+            raise WorkspaceIntegrityError("快照缺少唯一事实报告")
+        return report_paths[0]
+
+    @staticmethod
+    def _manifest_file_hash(manifest: dict[str, Any], relative: str) -> str:
+        for item in manifest["files"]:
+            if isinstance(item, dict) and item.get("path") == relative:
+                digest = item.get("sha256")
+                if isinstance(digest, str):
+                    return digest
+        raise FileNotFoundError("report artifact not found")
+
+    @classmethod
+    def _resolve_report_reference(cls, report_relative: str, reference: str) -> str:
+        if (
+            not isinstance(reference, str)
+            or not reference
+            or len(reference) > 512
+            or cls._contains_control(reference)
+            or "\\" in reference
+            or reference.startswith("/")
+            or _WINDOWS_ABSOLUTE_RE.match(reference)
+            or "://" in reference
+            or "?" in reference
+            or "#" in reference
+        ):
+            raise FileNotFoundError("report artifact not found")
+        parts = list(PurePosixPath(report_relative).parent.parts)
+        for part in reference.split("/"):
+            if part in {"", "."}:
+                raise FileNotFoundError("report artifact not found")
+            if part == "..":
+                if not parts:
+                    raise FileNotFoundError("report artifact not found")
+                parts.pop()
+            else:
+                parts.append(part)
+        relative = PurePosixPath(*parts).as_posix()
+        try:
+            return cls._safe_relative_path(relative)
+        except WorkspaceIntegrityError:
+            raise FileNotFoundError("report artifact not found") from None
 
     def export_snapshot(self, snapshot_id: str) -> Path:
         """Copy exactly one verified manifest inventory into a controlled export."""
