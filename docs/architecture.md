@@ -1,6 +1,6 @@
 # RepoBrief 当前架构与演进约束
 
-更新：2026-09-18。本文描述当前代码基线的模块职责和依赖方向。当前产品状态与
+更新：2026-09-20。本文描述当前代码基线的模块职责和依赖方向。当前产品状态与
 近期增量见 [当前状态与下一迭代](next-iteration.md)；MVP 统计含义仍以
 [数据口径](data-definitions.md) 为准。
 
@@ -36,7 +36,9 @@ repobrief/
 │       └── workspace.py          # 受控目录、manifest、哈希与导出
 ├── cli/                          # CLI 参数、显示和退出码
 ├── runtime.py                    # 当前 CLI 装配
-└── api/                          # 仅有包边界；FastAPI 应用/路由尚未实现
+├── desktop_runtime.py             # 本机 sidecar 的桌面组合根
+├── desktop_sidecar.py             # loopback sidecar 入口与父进程监控
+└── api/                           # FastAPI 本机任务／报告 HTTP 适配器
 ```
 
 根目录 `collect.py`、`analyze.py` 和 `repobrief.py` 是兼容入口，不承载新业务实现。
@@ -50,7 +52,14 @@ CLI
   ← runtime.LocalBackend
       → GitHub / storage / analysis / rendering adapters
 
-未来 FastAPI / Tauri / React
+React + TypeScript + Vite
+  → 类型化 loopback `/api/v1` 任务与报告事实
+  ← Tauri command 提供本机会话地址与令牌
+
+Tauri 2
+  → 拥有 Python sidecar 生命周期和受控本机工作区
+  → Python sidecar
+      → FastAPI
   → desktop application services
   → TaskStore / Workspace / Worker / CredentialStore 端口
   ← desktop adapters
@@ -62,7 +71,7 @@ CLI
 - `application` 只依赖本层和 `domain`，不导入 FastAPI、SQLite、Keyring、requests、
   Matplotlib、CLI 或装配模块。
 - `adapters` 实现端口，可以依赖应用和领域规则，不反向依赖 CLI 或 `runtime.py`。
-- `api` 是未来入口适配器，不得直接复制 GitHub 采集、统计或文件安全规则。
+- `api` 是本机入口适配器，不得直接复制 GitHub 采集、统计或文件安全规则。
 - React 只消费类型化事实，不访问任意本地路径、不运行 shell、不保存 Token。
 - Tauri 只拥有窗口、受控本机能力和 sidecar 生命周期，不实现统计业务。
 
@@ -91,16 +100,29 @@ CLI
 导出 ZIP 只包含 manifest 声明的证据。删除先提供文件数和可回收空间，再移动到带时间戳
 的可恢复位置。完整文件约束见 [桌面数据布局](desktop-data-layout.md)。
 
-这些能力是经过代码级测试的后端基础，不是可启动的桌面服务：当前 `runtime.py` 没有
-装配它们，`repobrief/api` 没有应用或路由，也没有 GUI 调用路径。
+`repobrief.desktop_runtime` 装配 SQLite、受控工作区、独立 worker 和快照服务；
+`repobrief.desktop_sidecar` 在随机 loopback 端口启动 FastAPI，并将会话令牌仅通过私有
+ready 握手交给其桌面拥有者。它可在拥有者消失后自行退出，但这仍不替代实际 Tauri 应用
+的主路径与退出行为验收。
+
+React 前端只消费 API 返回的任务事实、已验证 Markdown 及由报告相对引用定位的受控图表／
+`processed` 追溯产物，不存储 Token、不访问工作区路径，并以 session storage 保存已知任务
+ID 以恢复持久化终态。图表在前端转换为 CSP 允许的内存 `data:` URL；`metrics.json` 和
+`analysis-metadata.json` 通过 Tauri 原生保存对话框写出，桥接层只接受这两个固定文件名，不
+接受任意路径。它通过 API 健康探测显示本机服务可用性，不把启动成功推测为持续可用。
+
+`src-tauri` 是唯一拥有 Python sidecar 的进程：它从私有 ready 行校验 loopback 地址和会话
+令牌，并确认 `/health` 后才提供会话；macOS 内嵌应用只允许 `tauri://localhost`，开发环境
+只额外允许 Vite 的固定 loopback origin。sidecar 处于独立进程组，退出优先使用认证 HTTP
+关闭，超时才终止整个进程组。sidecar 同时监控其父进程，覆盖桌面进程异常消失时的残留风险。
 
 ## 尚未实现的边界
 
 - `SettingsService`、SQLite 设置读写接口和 macOS Keychain 生产适配器；
-- FastAPI `/api/v1`、SSE、会话/Host/origin 校验和 OpenAPI 契约；
-- sidecar server 的 loopback 启动、就绪输出和关闭；
-- React 组件、API client、关键流程测试；
-- Tauri 单实例、sidecar 所有权、退出清理、安装包和预览材料。
+- SSE 和 OpenAPI 文件；
+- 完整退出后的任务自动恢复；当前已签收的内部图形闭环仅覆盖会话内已知任务恢复，不扩展为完整
+  退出后的任务恢复。
+- 分发环境的 sidecar 资源解析、安装包和对外预览材料。
 
 依赖文件中出现 FastAPI、Uvicorn、Keyring 和 HTTPX，只证明依赖边界已准备，不证明
 对应服务或产品能力已实现。

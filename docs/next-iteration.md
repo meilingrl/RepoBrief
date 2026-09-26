@@ -1,6 +1,6 @@
 # RepoBrief 当前状态与下一迭代
 
-更新：2026-09-18。本文是当前实现状态、近期选择和优先级的唯一维护入口。已确认
+更新：2026-09-26。本文是当前实现状态、近期选择和优先级的唯一维护入口。已确认
 增量的稳定范围与验收合同见 `requirements.md`。README 只保留摘要；路线图和不足
 清单不再复制这里的状态。
 
@@ -22,6 +22,27 @@
 - 单活动任务协调、独立 worker 进程、阶段事件、取消和发布前取消保护。
 - 受控工作区、不可变快照、manifest 与哈希校验、证据 ZIP 导出、删除影响预览和
   可恢复删除。
+- 注入式 FastAPI 本机任务／报告契约：会话与来源限制、单公开仓库提交、持久化状态读取，
+  以及仅在已校验快照中读取 Markdown 事实报告、其相对图表和 `processed` 追溯产物。
+  产物读取只接受报告相对引用和 manifest 声明，不暴露原始数据或任意路径。worker 失败原因
+  经脱敏后进入任务终态。
+- Python sidecar 入口与桌面装配：随机 loopback 端口、私有 ready 握手、启动恢复，以及
+  受当前会话保护的正常关闭流程会取消活动任务并关闭 worker。
+- React + TypeScript + Vite 的最小单仓库界面和类型化本机 API client：输入公开仓库、
+  读取持久化状态／阶段／失败原因、以实际健康探测呈现服务状态、读取已验证 Markdown 报告及其
+  受控图表／追溯产物，并用会话存储恢复已知任务。组件流程测试已覆盖提交后的报告阅读、重新进入
+  终态任务、输入失败和服务／报告资源失败状态；前端生产构建已在本机运行。
+- 报告中的 `metrics.json` 和 `analysis-metadata.json` 链接通过 Tauri 原生保存对话框保存，避免
+  依赖 Tauri WebView 对 `Blob`、`blob:` URL 和临时 `a[download]` 点击的下载实现；其他受控产物保持
+  原有下载路径。Rust bridge 只接受这两个固定 basename，保存位置完全由用户通过系统对话框选择，
+  不开放任意路径或完整下载管理。读取仍使用既有报告产物 API，未改变相对引用、manifest 校验或
+  任意路径边界。同时修复了产物 API client 在成功的 `application/json` 响应上先解析 JSON、再读取
+  Blob 导致的 `Body is disturbed or locked` 二次消费错误。
+- Tauri 2 开发壳会使用项目内 Python 运行环境启动独立进程组中的 sidecar、读取私有 ready
+  握手并确认 loopback `/health` 后才把会话交给已加载的 Webview；退出时先调用认证 shutdown，
+  覆盖 worker 协作关闭窗口后才终止整个进程组。已在 Apple Silicon macOS 实际启动 Tauri 和
+  sidecar，并验证 Tauri 进程异常终止后 sidecar 不残留；Rust 进程测试覆盖认证关闭和强制
+  关闭时的 worker 清理。
 - FastAPI、Uvicorn、Keyring 和 HTTPX 的精确依赖及空的 API 包边界。
 
 ### 已验证
@@ -32,19 +53,34 @@
   只在 macOS job 配置中运行。
 - 当前基线未包含可证明远程 workflow 实际成功的记录，因此不能宣称远程矩阵通过。
 - `v0.1` 的双公开仓库真实验收仍是 CLI MVP 的历史证据，不是桌面产品验收。
+- 本轮 JSON 保存回归测试先复现原下载交互，再验证两个指定文件的 API 读取、原生保存桥接和受控
+  文件名；Vitest、前端生产构建、Python 测试、Ruff 和 Tauri Rust 生命周期测试均通过。
+- 根因确认包括两层：原下载交互依赖 Tauri WebView 对 `blob:` URL 和临时 `a[download]` 点击，且
+  旧只读替代路径曾在 API client 中二次消费成功的 JSON 响应体；当前修复保留既有报告产物安全边界，
+  仅增加固定 JSON 文件名的原生保存桥接。
+- 2026-09-26 真实 Tauri 启动复核：应用进程启动 Python sidecar，随机 loopback `/health` 返回
+  `{"status":"ready"}`；从当前源码构建未签名本地 `.app` 后，在真实 Tauri WebView 中两张 PNG
+  图表均显示真实图像内容；分别点击 `metrics.json` 和 `analysis-metadata.json` 均弹出 macOS
+  原生保存对话框，并实际保存为 `/tmp/metrics.json` 与 `/tmp/analysis-metadata.json`；关闭应用后
+  未发现同工作区的 Tauri、sidecar、worker 或 Vite 残留进程。
+
+### 本轮产品签收
+
+- 2026-09-26，产品负责人确认 Apple Silicon macOS 内部图形闭环验收通过。签收范围包括真实
+  Tauri 启动、单个公开仓库成功分析、错误地址与断网失败路径、WebView 刷新后的终态恢复、事实
+  报告阅读、两个 JSON 追溯产物的原生保存，以及退出后的 sidecar／worker／Vite 清理。
+- 本签收仅覆盖当前内部验证版和上述范围，不代表接近最终版，不授权对外发布或受邀预览。
 
 ### 尚未实现
 
 - 设置应用服务和 macOS Keychain 生产适配器；当前只有凭据协议、依赖和 SQLite
   `settings` 表。
-- FastAPI 应用、路由、SSE、会话鉴权、OpenAPI 文件和 sidecar server 入口。
-- React/TypeScript/Vite 前端、真实组件组合与浏览器关键流程测试。
-- Tauri 工程、sidecar 生命周期、退出清理、安装包和预览材料。
+- SSE 和 OpenAPI 文件。
+- 完整退出后的任务自动恢复不属于本轮能力；当前仅保留会话内已知任务的恢复边界。
+- 安装包、对外预览材料，以及面向分发环境的 Python sidecar 资源解析。
 
-### 待产品签收
+### 后续待产品签收
 
-- 图形应用的真实状态、失败原因、报告阅读和退出体验。
-- Apple Silicon macOS 上从启动到退出的内部纵向闭环。
 - 受邀预览所需的安装、隐私、许可证、安全和真实环境证据。
 
 ## 当前最小软件范围
@@ -65,9 +101,9 @@ Apple Silicon macOS 启动应用
 
 ## 建议的下一增量
 
-贯通一个内部桌面成功路径与失败路径：用最小 FastAPI 契约暴露创建/读取任务和读取
-报告，React 提供单仓库输入、真实任务状态、失败原因和报告阅读，Tauri 负责启动、
-就绪检查和退出时停止 sidecar。实施时按真实依赖确定组件顺序，不预写全量文件级任务。
+本轮内部图形闭环已完成签收，下一增量不自动启动。若进入下一轮，需先单独确认范围、
+验收门槛和是否进入第 9.4 节受邀预览；当前不因本轮签收而扩大到安装包、完整下载管理或
+其他平台。相关任务拆解与证据检查见[项目改进任务清单](improvement-checklist.md)。
 
 ## 内部图形闭环验收门槛
 
@@ -85,10 +121,12 @@ Apple Silicon macOS 启动应用
 - 刷新或重新进入任务视图后能读取已持久化终态；正常退出和失败退出后都没有遗留的
   sidecar 或 worker 进程，也不损坏已发布快照。
 - 真实组件组合和关键流程测试覆盖上述主路径，关键规则与安全边界保留聚焦单元测试；
-  最后由人完成目标机器上的产品签收。
+  本轮已于 2026-09-26 由产品负责人完成目标机器上的产品签收。
 
 安装包、对外说明、丰富设置、完整历史筛选和全套快照界面不是这道内部门槛的前置
 条件。稳定验收合同见 `requirements.md` 第 9.3 节。
+
+本轮增量明确不包含完整退出后的任务自动恢复；现有会话内的已知任务恢复边界保持不变。
 
 ## 暂不进入当前增量
 
