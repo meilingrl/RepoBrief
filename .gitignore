@@ -21,6 +21,11 @@ venv/
 .idea/
 .vscode/
 
+# JavaScript and Tauri build output
+node_modules/
+dist/
+src-tauri/target/
+
 # Generated data and reports
 data/raw/*
 !data/raw/.gitkeep
