@@ -49,9 +49,10 @@
 
 - 上述桌面后端模块有模型、SQLite、任务/worker、快照、工作区、架构和既有行为
   自动化测试。
-- CI 已配置 Python 3.14 的 Linux、macOS、Windows 检查；完整桌面工作区与快照测试
-  只在 macOS job 配置中运行。
-- 当前基线未包含可证明远程 workflow 实际成功的记录，因此不能宣称远程矩阵通过。
+- CI 已配置 Python 3.14 的 Linux、macOS、Windows 检查；完整桌面 API、sidecar、工作区
+  与快照测试只在 macOS job 配置中运行。
+- 2026-09-28，PR #2 的 push 与 pull request 两组远程矩阵均通过；该记录证明当前提交的
+  Python CI 范围，不替代真实 Tauri 界面或对外预览验收。
 - `v0.1` 的双公开仓库真实验收仍是 CLI MVP 的历史证据，不是桌面产品验收。
 - 本轮 JSON 保存回归测试先复现原下载交互，再验证两个指定文件的 API 读取、原生保存桥接和受控
   文件名；Vitest、前端生产构建、Python 测试、Ruff 和 Tauri Rust 生命周期测试均通过。

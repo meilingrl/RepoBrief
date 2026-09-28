@@ -154,6 +154,6 @@ URL；`metrics.json` 和
 ## 验证边界
 
 日常 Python 质量命令记录在 `CONTRIBUTING.md`。当前 CI 文件配置了 Python 3.14 的
-Linux、macOS、Windows job，并在 macOS job 运行完整桌面工作区/快照测试；当前基线
-没有远程运行结果证据。纯文档修改只需验证链接、内容一致性和 `git diff --check`，
-不重复运行全量软件测试。
+Linux、macOS、Windows job，并在 macOS job 运行完整桌面 API、sidecar、工作区和快照
+测试。2026-09-28，PR #2 的 push 与 pull request 两组远程矩阵均通过。纯文档修改只需
+验证链接、内容一致性和 `git diff --check`，不重复运行全量软件测试。
