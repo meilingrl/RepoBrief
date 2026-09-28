@@ -24,8 +24,8 @@
   可恢复删除。
 - 注入式 FastAPI 本机任务／报告契约：会话与来源限制、单公开仓库提交、持久化状态读取，
   以及仅在已校验快照中读取 Markdown 事实报告、其相对图表和 `processed` 追溯产物。
-  产物读取只接受报告相对引用和 manifest 声明，不暴露原始数据或任意路径。worker 失败原因
-  经脱敏后进入任务终态。
+  产物读取只接受固定产品产物名并由服务端从已验证 manifest 定位，不暴露原始数据或任意路径。
+  worker 失败原因经脱敏后进入任务终态。
 - Python sidecar 入口与桌面装配：随机 loopback 端口、私有 ready 握手、启动恢复，以及
   受当前会话保护的正常关闭流程会取消活动任务并关闭 worker。
 - React + TypeScript + Vite 的最小单仓库界面和类型化本机 API client：输入公开仓库、
@@ -35,15 +35,15 @@
 - 报告中的 `metrics.json` 和 `analysis-metadata.json` 链接通过 Tauri 原生保存对话框保存，避免
   依赖 Tauri WebView 对 `Blob`、`blob:` URL 和临时 `a[download]` 点击的下载实现；其他受控产物保持
   原有下载路径。Rust bridge 只接受这两个固定 basename，保存位置完全由用户通过系统对话框选择，
-  不开放任意路径或完整下载管理。读取仍使用既有报告产物 API，未改变相对引用、manifest 校验或
-  任意路径边界。同时修复了产物 API client 在成功的 `application/json` 响应上先解析 JSON、再读取
-  Blob 导致的 `Body is disturbed or locked` 二次消费错误。
+  不开放任意路径或完整下载管理。读取仍使用既有报告产物 API，产物名采用固定枚举并保留
+  manifest 校验与任意路径边界。同时修复了产物 API client 在成功的 `application/json` 响应上
+  先解析 JSON、再读取 Blob 导致的 `Body is disturbed or locked` 二次消费错误。
 - Tauri 2 开发壳会使用项目内 Python 运行环境启动独立进程组中的 sidecar、读取私有 ready
   握手并确认 loopback `/health` 后才把会话交给已加载的 Webview；退出时先调用认证 shutdown，
   覆盖 worker 协作关闭窗口后才终止整个进程组。已在 Apple Silicon macOS 实际启动 Tauri 和
-  sidecar，并验证 Tauri 进程异常终止后 sidecar 不残留；Rust 进程测试覆盖认证关闭和强制
-  关闭时的 worker 清理。
-- FastAPI、Uvicorn、Keyring 和 HTTPX 的精确依赖及空的 API 包边界。
+  sidecar，并验证 Tauri 进程异常终止后 sidecar 不残留；Rust 进程测试覆盖认证 shutdown，
+  以及强制停止路径中替身子进程的进程组清理。
+- FastAPI、Uvicorn、Keyring 和 HTTPX 的精确依赖，以及已实现的最小本机 API 契约。
 
 ### 已验证
 

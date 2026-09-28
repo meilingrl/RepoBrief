@@ -105,9 +105,10 @@ Tauri 2
 ready 握手交给其桌面拥有者。它可在拥有者消失后自行退出，但这仍不替代实际 Tauri 应用
 的主路径与退出行为验收。
 
-React 前端只消费 API 返回的任务事实、已验证 Markdown 及由报告相对引用定位的受控图表／
-`processed` 追溯产物，不存储 Token、不访问工作区路径，并以 session storage 保存已知任务
-ID 以恢复持久化终态。图表在前端转换为 CSP 允许的内存 `data:` URL；`metrics.json` 和
+React 前端只消费 API 返回的任务事实、已验证 Markdown 及固定枚举的受控图表／追溯产物；
+服务端按产品产物名从已验证 manifest 定位文件。前端不存储 Token、不访问工作区路径，并以
+session storage 保存已知任务 ID 以恢复持久化终态。图表在前端转换为 CSP 允许的内存 `data:`
+URL；`metrics.json` 和
 `analysis-metadata.json` 通过 Tauri 原生保存对话框写出，桥接层只接受这两个固定文件名，不
 接受任意路径。它通过 API 健康探测显示本机服务可用性，不把启动成功推测为持续可用。
 

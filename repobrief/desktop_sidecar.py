@@ -24,7 +24,9 @@ def _positive_pid(value: str) -> int:
     try:
         parsed = int(value)
     except ValueError as error:
-        raise argparse.ArgumentTypeError("parent PID must be a positive integer") from error
+        raise argparse.ArgumentTypeError(
+            "parent PID must be a positive integer"
+        ) from error
     if parsed <= 1:
         raise argparse.ArgumentTypeError("parent PID must be greater than one")
     return parsed

@@ -51,12 +51,22 @@ export interface DesktopReport {
   markdown: string;
 }
 
+export type ReportArtifactName =
+  | "commits_by_month.png"
+  | "open_issue_age_distribution.png"
+  | "commits.csv"
+  | "open_issues.csv"
+  | "closed_issues.csv"
+  | "releases.csv"
+  | "metrics.json"
+  | "analysis-metadata.json";
+
 export interface DesktopApi {
   health(): Promise<void>;
   submitTask(repository: string): Promise<DesktopTask>;
   getTask(taskId: string): Promise<DesktopTask>;
   getReport(taskId: string): Promise<DesktopReport>;
-  readReportArtifact(taskId: string, reference: string): Promise<Blob>;
+  readReportArtifact(taskId: string, artifact: ReportArtifactName): Promise<Blob>;
   saveReportArtifact(filename: string, content: Uint8Array): Promise<boolean>;
 }
 
@@ -156,9 +166,9 @@ export function createDesktopApi(session: DesktopSession): DesktopApi {
         `/api/v1/tasks/${encodeURIComponent(taskId)}/report`,
       );
     },
-    readReportArtifact(taskId, reference) {
+    readReportArtifact(taskId, artifact) {
       return readArtifact(
-        `/api/v1/tasks/${encodeURIComponent(taskId)}/report-artifact?reference=${encodeURIComponent(reference)}`,
+        `/api/v1/tasks/${encodeURIComponent(taskId)}/report-artifact?artifact=${encodeURIComponent(artifact)}`,
       );
     },
     saveReportArtifact(filename, content) {

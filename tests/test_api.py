@@ -191,7 +191,7 @@ def test_api_returns_report_text_only_from_a_verified_snapshot(tmp_path: Path) -
     }
 
 
-def test_api_serves_only_report_relative_declared_artifacts(tmp_path: Path) -> None:
+def test_api_serves_only_enumerated_verified_report_artifacts(tmp_path: Path) -> None:
     client, store, workspace = api_client(tmp_path)
     task = desktop_task()
     staging, result = controlled_report_result(workspace, task)
@@ -221,17 +221,22 @@ def test_api_serves_only_report_relative_declared_artifacts(tmp_path: Path) -> N
 
     chart_response = client.get(
         f"/api/v1/tasks/{task.id}/report-artifact",
-        params={"reference": "commits_by_month.png"},
+        params={"artifact": "commits_by_month.png"},
         headers=desktop_headers(),
     )
     metrics_response = client.get(
         f"/api/v1/tasks/{task.id}/report-artifact",
-        params={"reference": "../../../processed/snapshot/run-1/metrics.json"},
+        params={"artifact": "metrics.json"},
         headers=desktop_headers(),
     )
-    rejected_response = client.get(
+    traversal_response = client.get(
         f"/api/v1/tasks/{task.id}/report-artifact",
-        params={"reference": "../../../raw/snapshot/manifest.json"},
+        params={"artifact": "../metrics.json"},
+        headers=desktop_headers(),
+    )
+    unknown_response = client.get(
+        f"/api/v1/tasks/{task.id}/report-artifact",
+        params={"artifact": "future-secret.json"},
         headers=desktop_headers(),
     )
 
@@ -241,7 +246,8 @@ def test_api_serves_only_report_relative_declared_artifacts(tmp_path: Path) -> N
     assert metrics_response.status_code == 200
     assert metrics_response.headers["content-type"] == "application/json"
     assert metrics_response.content == b'{"score": 1}'
-    assert rejected_response.status_code == 404
+    assert traversal_response.status_code == 422
+    assert unknown_response.status_code == 422
 
 
 def test_api_maps_report_integrity_read_errors_to_a_conflict(tmp_path: Path) -> None:

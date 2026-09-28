@@ -60,10 +60,19 @@ describe("createDesktopApi", () => {
 
     const artifact = await api.readReportArtifact(
       "task-123",
-      "../../../processed/snapshot/run-1/metrics.json",
+      "metrics.json",
     );
 
     expect(await artifact.text()).toBe('{"score":1}');
+    expect(fetchRequest).toHaveBeenCalledWith(
+      "http://127.0.0.1:43120/api/v1/tasks/task-123/report-artifact?artifact=metrics.json",
+      {
+        headers: {
+          "Content-Type": "application/json",
+          "X-RepoBrief-Session": "private-desktop-session",
+        },
+      },
+    );
   });
 
   it("sends only the controlled artifact name and bytes to the native save bridge", async () => {

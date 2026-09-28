@@ -21,6 +21,10 @@ from typing import Any, BinaryIO, Self
 from uuid import uuid4
 
 from repobrief.application.desktop.models import SnapshotRecord, TaskRecord
+from repobrief.application.desktop.snapshots import (
+    REPORT_ARTIFACT_PREFIXES,
+    ReportArtifactName,
+)
 from repobrief.application.models import DatasetSummary, ReportRequest, ReportResult
 from repobrief.domain.analysis_rules import format_utc
 from repobrief.domain.schemas import (
@@ -1027,9 +1031,7 @@ class DesktopWorkspace:
                     if not verification.verified:
                         raise WorkspaceIntegrityError("不能读取未通过校验的快照")
                     report_relative = self._report_path_from_manifest(manifest)
-                    report = self._read_relative_bytes_fd(
-                        snapshot_fd, report_relative
-                    )
+                    report = self._read_relative_bytes_fd(snapshot_fd, report_relative)
                     expected_hash = self._manifest_file_hash(manifest, report_relative)
                     if hashlib.sha256(report).hexdigest() != expected_hash:
                         raise WorkspaceIntegrityError("事实报告哈希不匹配")
@@ -1043,9 +1045,9 @@ class DesktopWorkspace:
             raise WorkspaceIntegrityError("无法安全读取事实报告") from None
 
     def read_snapshot_report_artifact(
-        self, snapshot_id: str, reference: str
+        self, snapshot_id: str, artifact: ReportArtifactName
     ) -> tuple[str, bytes]:
-        """Read a verified report-relative image or traceability artifact only."""
+        """Read one verified artifact from the fixed desktop product contract."""
 
         snapshot_id = self._validate_id(snapshot_id, "snapshot ID")
         self._assert_managed_roots()
@@ -1067,12 +1069,9 @@ class DesktopWorkspace:
                     )
                     if not verification.verified:
                         raise WorkspaceIntegrityError("不能读取未通过校验的快照")
-                    report_relative = self._report_path_from_manifest(manifest)
-                    artifact_relative = self._resolve_report_reference(
-                        report_relative, reference
+                    artifact_relative = self._artifact_path_from_manifest(
+                        manifest, artifact
                     )
-                    if not artifact_relative.startswith(("output/", "processed/")):
-                        raise FileNotFoundError("report artifact not found")
                     expected_hash = self._manifest_file_hash(
                         manifest, artifact_relative
                     )
@@ -1122,36 +1121,24 @@ class DesktopWorkspace:
                     return digest
         raise FileNotFoundError("report artifact not found")
 
-    @classmethod
-    def _resolve_report_reference(cls, report_relative: str, reference: str) -> str:
-        if (
-            not isinstance(reference, str)
-            or not reference
-            or len(reference) > 512
-            or cls._contains_control(reference)
-            or "\\" in reference
-            or reference.startswith("/")
-            or _WINDOWS_ABSOLUTE_RE.match(reference)
-            or "://" in reference
-            or "?" in reference
-            or "#" in reference
-        ):
+    @staticmethod
+    def _artifact_path_from_manifest(
+        manifest: dict[str, Any], artifact: ReportArtifactName
+    ) -> str:
+        prefix = REPORT_ARTIFACT_PREFIXES.get(artifact)
+        if prefix is None:
             raise FileNotFoundError("report artifact not found")
-        parts = list(PurePosixPath(report_relative).parent.parts)
-        for part in reference.split("/"):
-            if part in {"", "."}:
-                raise FileNotFoundError("report artifact not found")
-            if part == "..":
-                if not parts:
-                    raise FileNotFoundError("report artifact not found")
-                parts.pop()
-            else:
-                parts.append(part)
-        relative = PurePosixPath(*parts).as_posix()
-        try:
-            return cls._safe_relative_path(relative)
-        except WorkspaceIntegrityError:
-            raise FileNotFoundError("report artifact not found") from None
+        matches = [
+            item["path"]
+            for item in manifest["files"]
+            if isinstance(item, dict)
+            and isinstance(item.get("path"), str)
+            and item["path"].startswith(prefix)
+            and PurePosixPath(item["path"]).name == artifact
+        ]
+        if len(matches) != 1:
+            raise FileNotFoundError("report artifact not found")
+        return matches[0]
 
     def export_snapshot(self, snapshot_id: str) -> Path:
         """Copy exactly one verified manifest inventory into a controlled export."""

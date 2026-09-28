@@ -10,6 +10,27 @@ from typing import Any, Literal, Protocol
 from repobrief.application.desktop.models import SnapshotRecord
 
 IntegrityStatus = Literal["verified", "unverified", "missing"]
+ReportArtifactName = Literal[
+    "commits_by_month.png",
+    "open_issue_age_distribution.png",
+    "commits.csv",
+    "open_issues.csv",
+    "closed_issues.csv",
+    "releases.csv",
+    "metrics.json",
+    "analysis-metadata.json",
+]
+
+REPORT_ARTIFACT_PREFIXES: dict[ReportArtifactName, str] = {
+    "commits_by_month.png": "output/",
+    "open_issue_age_distribution.png": "output/",
+    "commits.csv": "processed/",
+    "open_issues.csv": "processed/",
+    "closed_issues.csv": "processed/",
+    "releases.csv": "processed/",
+    "metrics.json": "processed/",
+    "analysis-metadata.json": "processed/",
+}
 
 
 class _SnapshotPaths(Protocol):
@@ -35,7 +56,7 @@ class _SnapshotWorkspace(Protocol):
     def read_snapshot_report(self, snapshot_id: str) -> str: ...
 
     def read_snapshot_report_artifact(
-        self, snapshot_id: str, reference: str
+        self, snapshot_id: str, artifact: ReportArtifactName
     ) -> tuple[str, bytes]: ...
 
     def export_snapshot_archive(self, snapshot_id: str) -> Path: ...
@@ -193,8 +214,10 @@ class SnapshotService:
             raise SnapshotIntegrityError("无法安全读取事实报告") from error
         return SnapshotReport(snapshot.id, "verified", markdown)
 
-    def report_artifact(self, snapshot_id: str, reference: str) -> SnapshotArtifact:
-        """Read one verified artifact linked from the snapshot's fact report."""
+    def report_artifact(
+        self, snapshot_id: str, artifact: ReportArtifactName
+    ) -> SnapshotArtifact:
+        """Read one verified artifact from the fixed desktop product contract."""
 
         snapshot = self._snapshot(snapshot_id)
         inspection = self.verify(snapshot.id)
@@ -204,7 +227,7 @@ class SnapshotService:
             )
         try:
             path, content = self.workspace.read_snapshot_report_artifact(
-                snapshot.id, reference
+                snapshot.id, artifact
             )
         except FileNotFoundError as error:
             raise SnapshotArtifactNotFoundError("report artifact not found") from error

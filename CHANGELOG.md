@@ -1,13 +1,23 @@
 # 版本记录
 
+## 未发布 — 内部图形闭环，2026-09-26
+
+- 新增最小 FastAPI 桌面契约、React 单仓库流程、Tauri 2 外壳与 Python sidecar 生命周期。
+- 支持提交公开仓库、呈现持久化状态与失败原因、读取已校验报告与固定枚举产物，以及通过
+  macOS 原生保存对话框保存两个 JSON 追溯文件。
+- Apple Silicon macOS 目标机已签收启动、成功／失败分析、报告阅读、刷新恢复已知终态、
+  JSON 保存和退出清理；代码级验证与目标机产品验收分别记录。
+- 完整退出后的任务自动恢复、安装包、分发资源解析、签名／公证和受邀预览仍未实现。
+
 ## 未发布 — 桌面后端基础，2026-09-18
 
 - 新增桌面任务/事件/快照 DTO、SQLite 持久化、单活动任务协调、启动恢复和取消语义。
 - 新增独立 worker 进程，复用既有 `ReportService`，不复制统计与报告算法。
 - 新增受控证据工作区、不可变快照、manifest/哈希校验、证据 ZIP 导出、删除影响预览
   和可恢复删除，并补充对应安全边界。
-- FastAPI、Uvicorn、Keyring 和 HTTPX 已精确固定，API 包边界已建立；设置/Keychain
-  服务、FastAPI 路由、sidecar、React 前端、Tauri 和安装包仍未实现。
+- FastAPI、Uvicorn、Keyring 和 HTTPX 已精确固定，API 包边界已建立；本节所述当时尚未
+  实现的 FastAPI 路由、sidecar、React 前端和 Tauri 已由后续内部图形闭环补齐。设置／
+  Keychain 服务与安装包仍未实现。
 - CI 配置将完整桌面工作区/快照测试限定在 macOS job；配置存在不代表远程 workflow
   已实际验收。
 - 当前后端模块不等于图形软件闭环，也未达到受邀对外预览门槛。

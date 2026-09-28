@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from repobrief.application.desktop.models import TaskRecord, TaskRequest
 from repobrief.application.desktop.snapshots import (
+    ReportArtifactName,
     SnapshotArtifactNotFoundError,
     SnapshotIntegrityError,
     SnapshotNotFoundError,
@@ -149,7 +150,9 @@ def create_api_app(
         if request.url.path != "/health" and request.method != "OPTIONS":
             provided = request.headers.get(_SESSION_HEADER)
             if provided is None or not hmac.compare_digest(provided, session_token):
-                return JSONResponse({"detail": "desktop session required"}, status_code=401)
+                return JSONResponse(
+                    {"detail": "desktop session required"}, status_code=401
+                )
         return await call_next(request)  # type: ignore[operator]
 
     @app.get("/health")
@@ -205,7 +208,7 @@ def create_api_app(
         }
 
     @app.get("/api/v1/tasks/{task_id}/report-artifact")
-    def read_report_artifact(task_id: str, reference: str) -> Response:
+    def read_report_artifact(task_id: str, artifact: ReportArtifactName) -> Response:
         try:
             task = task_service.get(task_id)
         except InputError as error:
@@ -215,17 +218,21 @@ def create_api_app(
         if task.snapshot_id is None:
             raise HTTPException(status_code=409, detail="report is not published")
         try:
-            artifact = snapshot_service.report_artifact(task.snapshot_id, reference)
+            report_artifact = snapshot_service.report_artifact(
+                task.snapshot_id, artifact
+            )
         except SnapshotArtifactNotFoundError as error:
-            raise HTTPException(status_code=404, detail="report artifact not found") from error
+            raise HTTPException(
+                status_code=404, detail="report artifact not found"
+            ) from error
         except SnapshotIntegrityError as error:
             raise HTTPException(
                 status_code=409,
                 detail="snapshot integrity verification failed",
             ) from error
         return Response(
-            content=artifact.content,
-            media_type=_artifact_media_type(artifact.path),
+            content=report_artifact.content,
+            media_type=_artifact_media_type(report_artifact.path),
             headers={"Cache-Control": "no-store"},
         )
 

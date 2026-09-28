@@ -131,9 +131,35 @@ describe("App", () => {
     await waitFor(() => {
       expect(api.readReportArtifact).toHaveBeenCalledWith(
         completedTask.id,
-        "../../../processed/snapshot/run-1/metrics.json",
+        "metrics.json",
       );
     });
+  });
+
+  it("renders GFM report tables without creating links for untrusted destinations", async () => {
+    const api = completedApi();
+    api.getReport = vi.fn().mockResolvedValue({
+      task_id: completedTask.id,
+      snapshot_id: completedTask.snapshot_id,
+      integrity: "verified",
+      markdown:
+        "| 项目 | 值 |\n|---|---|\n| 仓库 | owner/repo |\n\n" +
+        "[外部地址](https://untrusted.example)\n\n" +
+        "[未声明产物](future-secret.json)\n\n" +
+        "![外部图](https://untrusted.example/image.png)",
+    });
+
+    render(<App api={api} />);
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText("公开 GitHub 仓库"), "owner/repo");
+    await user.click(screen.getByRole("button", { name: "开始分析" }));
+
+    expect(await screen.findByRole("table")).toBeTruthy();
+    expect(screen.getByText("外部地址")).toBeTruthy();
+    expect(screen.getByText("未声明产物")).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "外部地址" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "未声明产物" })).toBeNull();
+    expect(screen.queryByRole("img", { name: "外部图" })).toBeNull();
   });
 
   it("renders report charts with a CSP-safe image source", async () => {
@@ -201,7 +227,7 @@ describe("App", () => {
     expect(new TextDecoder().decode(metricsBytes)).toBe('{"commits": 3}');
     expect(api.readReportArtifact).toHaveBeenCalledWith(
       completedTask.id,
-      "../../../processed/snapshot/run-1/metrics.json",
+      "metrics.json",
     );
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(anchorClick).not.toHaveBeenCalled();
@@ -215,7 +241,7 @@ describe("App", () => {
     );
     expect(api.readReportArtifact).toHaveBeenCalledWith(
       completedTask.id,
-      "../../../processed/snapshot/run-1/analysis-metadata.json",
+      "analysis-metadata.json",
     );
     expect(api.saveReportArtifact).toHaveBeenCalledTimes(2);
     expect(screen.queryByRole("dialog")).toBeNull();

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +13,8 @@ from repobrief.domain.schemas import STATUS_LABELS
 def markdown_escape(value: Any) -> str:
     """Escape dynamic text used in Markdown table cells."""
 
-    return str(value).replace("|", "\\|").replace("\n", " ")
+    text = str(value).replace("\n", " ")
+    return re.sub(r"([\\`*_[\]{}()<>#+!|\-])", r"\\\1", text)
 
 
 def status_suffix(value: dict[str, Any]) -> str:

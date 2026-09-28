@@ -17,18 +17,15 @@ RepoBrief 不给项目打分，不判断项目“健康”与否，也不替用�
 当前状态、近期增量和验收边界只维护在 [下一迭代](docs/next-iteration.md)。重要
 实现变化见 [版本记录](CHANGELOG.md)，不移动或覆盖 `v0.1`。
 
-当前基线已经实现并有代码级测试覆盖：模块化 Python 核心、独立任务与事件持久化、
-单 worker 执行、启动恢复、取消与发布前取消保护，以及不可变证据快照、哈希校验、
-ZIP 导出和可恢复删除。它们仍是后端能力，不等于用户可用的桌面产品。
+当前基线已实现模块化 Python 核心、任务与事件持久化、单 worker、恢复／取消、不可变
+证据快照及受控报告读取，并贯通 FastAPI、React/Vite、Tauri 2 与 Python sidecar。首个
+Apple Silicon macOS 内部图形闭环已于 2026-09-26 完成产品验收：可提交单个公开仓库、
+查看真实状态与失败原因、阅读报告及保存两个 JSON 追溯产物，刷新可恢复已知终态，退出
+后不遗留本轮后台进程。
 
-当前尚未形成图形软件闭环：仓库没有 FastAPI 路由、React/Vite 前端、Tauri 外壳、
-sidecar 启动入口或安装包。React + TypeScript + Vite、FastAPI 和 Tauri 2 是已确认的
-实现路线，不是已交付功能。CI 配置也不等于远程验收通过。
-
-首个内部纵向闭环的目标是：Apple Silicon macOS 启动应用，输入一个公开 GitHub 仓库，
-执行分析，呈现真实状态和失败原因，阅读事实报告，并在退出时正确停止后台进程。
-内部闭环完成后，仍须单独通过安装、隐私、许可证、安全和真实环境验收，才能讨论受邀
-对外预览。
+这仍是内部开发环境验证版，不是可分发产品。完整退出后的任务自动恢复、分发环境 sidecar
+资源解析、安装包、签名／公证，以及隐私、许可证、安全和真实安装环境验收仍未完成；对外
+受邀预览必须作为独立增量重新确认范围。CI 配置也不等于远程 workflow 已实际通过。
 
 ## 第一版目标
 
@@ -232,13 +229,18 @@ RepoBrief/
 ├── analyze.py                 # 旧分析入口与兼容导出
 ├── repobrief/                 # 可复用 Python 包
 │   ├── runtime.py            # CLI 本地适配器装配
-│   ├── api/                  # API 包边界；路由尚未实现
+│   ├── desktop_runtime.py    # 桌面服务、worker 与工作区装配
+│   ├── desktop_sidecar.py    # 本机 FastAPI sidecar 启动入口
+│   ├── api/                  # 最小本机任务与报告路由
 │   ├── cli/                  # 命令行交互
 │   ├── application/          # 用例、请求、结果、进度事件
 │   │   └── desktop/           # 任务、worker、快照的应用契约
 │   ├── domain/               # 清洗、指标、输入与质量规则
 │   └── adapters/             # GitHub、存储、图表、报告和桌面持久化
 │       └── desktop/           # SQLite、worker、受控证据工作区
+├── src/                       # React 单仓库桌面界面与 API client
+├── src-tauri/                 # Tauri 外壳、sidecar 生命周期与原生保存桥接
+├── package.json               # 前端与 Tauri 开发命令
 ├── requirements.txt          # 运行依赖
 ├── requirements-dev.txt      # 测试与代码检查依赖
 ├── README.md
@@ -257,6 +259,6 @@ RepoBrief/
 └── tests/                     # 固定响应与离线自动化测试
 ```
 
-说明：CLI 的 MVP 主链路和桌面后端基础能力已经实现；图形、HTTP、sidecar 和安装包
-尚未交付。MVP 依赖有历史真实仓库验收，新桌面后端依赖已精确固定但不继承该产品验收
-结论；历史验收证据见 `docs/acceptance.md`，当前状态以 `docs/next-iteration.md` 为准。
+说明：CLI 的 MVP 主链路与内部图形闭环已经实现；HTTP、React、Tauri 和开发环境 sidecar
+已于 2026-09-26 完成目标机产品验收，但安装包与分发环境 sidecar 尚未交付。历史验收证据见
+`docs/acceptance.md`，当前状态以 `docs/next-iteration.md` 为准。

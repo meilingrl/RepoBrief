@@ -47,6 +47,8 @@ _TASK_PHASES = (
     "cancelled",
     "interrupted",
 )
+
+
 class SqliteTaskStoreError(RuntimeError):
     """Raised when persisted desktop task data is malformed or inconsistent."""
 

@@ -117,10 +117,13 @@ impl SidecarProcess {
             .stderr(Stdio::null());
         configure_sidecar_process_group(&mut command);
         let mut child = command.spawn().map_err(|_| "无法启动本机分析服务。")?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "本机分析服务没有返回就绪状态。".to_string())?;
+        let stdout = match child.stdout.take() {
+            Some(stdout) => stdout,
+            None => {
+                stop_child(&mut child);
+                return Err("本机分析服务没有返回就绪状态。".to_string());
+            }
+        };
 
         let ready = match read_ready_with_timeout(stdout) {
             Ok(ready) => ready,
@@ -129,13 +132,7 @@ impl SidecarProcess {
                 return Err(error);
             }
         };
-        let session = session_from_ready(ready)?;
-        let port = session
-            .base_url
-            .rsplit(':')
-            .next()
-            .and_then(|value| value.parse::<u16>().ok())
-            .ok_or_else(|| "本机分析服务返回了无效的就绪状态。".to_string())?;
+        let (session, port) = session_from_ready_or_stop(&mut child, ready)?;
         if wait_for_sidecar_health(port).is_err() {
             stop_child(&mut child);
             return Err("本机分析服务未通过就绪探测。".to_string());
@@ -256,6 +253,25 @@ fn session_from_ready(ready: SidecarReady) -> Result<DesktopSession, String> {
     })
 }
 
+fn session_from_ready_or_stop(
+    child: &mut Child,
+    ready: SidecarReady,
+) -> Result<(DesktopSession, u16), String> {
+    let result = session_from_ready(ready).and_then(|session| {
+        let port = session
+            .base_url
+            .rsplit(':')
+            .next()
+            .and_then(|value| value.parse::<u16>().ok())
+            .ok_or_else(|| "本机分析服务返回了无效的就绪状态。".to_string())?;
+        Ok((session, port))
+    });
+    if result.is_err() {
+        stop_child(child);
+    }
+    result
+}
+
 fn valid_session_token(value: &str) -> bool {
     value.len() >= 24
         && value
@@ -328,6 +344,7 @@ fn stop_child(child: &mut Child) {
         let process_group = format!("-{}", child.id());
         let _ = Command::new("/bin/kill")
             .args(["-KILL", &process_group])
+            .stderr(Stdio::null())
             .status();
     }
     let _ = child.kill();
@@ -432,8 +449,9 @@ mod tests {
     use std::os::unix::process::CommandExt;
 
     use super::{
-        SidecarProcess, project_root, read_ready_with_timeout, session_from_ready,
-        sidecar_command_arguments, sidecar_interpreter, validate_report_artifact_filename,
+        SidecarProcess, SidecarReady, project_root, read_ready_with_timeout, session_from_ready,
+        session_from_ready_or_stop, sidecar_command_arguments, sidecar_interpreter,
+        validate_report_artifact_filename,
     };
 
     #[test]
@@ -443,6 +461,32 @@ mod tests {
         assert!(validate_report_artifact_filename("../metrics.json").is_err());
         assert!(validate_report_artifact_filename("other.json").is_err());
         assert!(validate_report_artifact_filename("metrics.json/child").is_err());
+    }
+
+    #[test]
+    fn invalid_ready_state_stops_the_spawned_sidecar() {
+        let mut command = Command::new(sidecar_interpreter().expect("test interpreter"));
+        command
+            .args(["-c", "import time; time.sleep(60)"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        command.process_group(0);
+        let mut child = command.spawn().expect("test sidecar process must start");
+        let invalid = SidecarReady {
+            event: "ready".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            session_token: "valid-looking-session-token".to_string(),
+        };
+
+        let result = session_from_ready_or_stop(&mut child, invalid);
+
+        assert!(result.is_err());
+        assert!(
+            child.try_wait().expect("test process status").is_some(),
+            "invalid handshake must not leave the sidecar running",
+        );
     }
 
     #[test]

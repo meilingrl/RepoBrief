@@ -8,6 +8,7 @@ import {
   useState,
 } from "react";
 import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 
 import {
   ApiError,
@@ -16,6 +17,7 @@ import {
   type DesktopTask,
   type DesktopTaskPhase,
   type DesktopTaskState,
+  type ReportArtifactName,
 } from "./api";
 
 const LATEST_TASK_KEY = "repobrief.latestTaskId";
@@ -68,24 +70,38 @@ function serviceUnavailable(error: unknown): boolean {
   return error instanceof ApiError && error.status === 0;
 }
 
-function isReportArtifactReference(value: string | undefined): value is string {
-  return Boolean(
-    value &&
-      !value.startsWith("/") &&
-      !value.startsWith("#") &&
-      !value.includes("\\") &&
-      !value.includes("://") &&
-      !value.includes("?") &&
-      !value.includes("#"),
-  );
+const REPORT_ARTIFACT_NAMES = new Set<ReportArtifactName>([
+  "commits_by_month.png",
+  "open_issue_age_distribution.png",
+  "commits.csv",
+  "open_issues.csv",
+  "closed_issues.csv",
+  "releases.csv",
+  "metrics.json",
+  "analysis-metadata.json",
+]);
+
+function reportArtifactName(
+  value: string | undefined,
+): ReportArtifactName | null {
+  if (
+    !value ||
+    value.startsWith("/") ||
+    value.startsWith("#") ||
+    value.includes("\\") ||
+    value.includes("://") ||
+    value.includes("?") ||
+    value.includes("#")
+  ) {
+    return null;
+  }
+  const name = value.split("/").at(-1);
+  return name && REPORT_ARTIFACT_NAMES.has(name as ReportArtifactName)
+    ? (name as ReportArtifactName)
+    : null;
 }
 
-function artifactName(reference: string): string {
-  return reference.split("/").at(-1) || "report-artifact";
-}
-
-function isNativeSaveArtifact(reference: string): boolean {
-  const name = artifactName(reference);
+function isNativeSaveArtifact(name: ReportArtifactName): boolean {
   return name === "metrics.json" || name === "analysis-metadata.json";
 }
 
@@ -113,16 +129,17 @@ function ReportImage({
 }: ReportArtifactProps & ComponentPropsWithoutRef<"img">) {
   const [url, setUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const artifact = reportArtifactName(src);
 
   useEffect(() => {
-    if (!isReportArtifactReference(src)) {
+    if (!artifact) {
       return undefined;
     }
     let cancelled = false;
     setUrl(null);
     setError(null);
     void api
-      .readReportArtifact(taskId, src)
+      .readReportArtifact(taskId, artifact)
       .then(async (artifact) => {
         const dataUrl = await blobToDataUrl(artifact);
         if (!cancelled) {
@@ -137,10 +154,10 @@ function ReportImage({
     return () => {
       cancelled = true;
     };
-  }, [api, src, taskId]);
+  }, [api, artifact, taskId]);
 
-  if (!isReportArtifactReference(src)) {
-    return <img src={src} alt={alt} {...props} />;
+  if (!artifact) {
+    return <span className="report-asset-error">不支持的报告图表。</span>;
   }
   if (error) {
     return <span className="report-asset-error">无法读取图表：{error}</span>;
@@ -160,33 +177,30 @@ function ReportLink({
 }: ReportArtifactProps & ComponentPropsWithoutRef<"a"> & { children?: ReactNode }) {
   const [error, setError] = useState<string | null>(null);
 
-  if (!isReportArtifactReference(href)) {
-    return (
-      <a href={href} {...props}>
-        {children}
-      </a>
-    );
+  const artifact = reportArtifactName(href);
+  if (!artifact) {
+    return <span>{children}</span>;
   }
-  const reference = href;
+  const artifactName = artifact;
 
   async function downloadArtifact() {
     setError(null);
     try {
-      const artifact = await api.readReportArtifact(taskId, reference);
-      if (isNativeSaveArtifact(reference)) {
+      const content = await api.readReportArtifact(taskId, artifactName);
+      if (isNativeSaveArtifact(artifactName)) {
         await api.saveReportArtifact(
-          artifactName(reference),
-          new Uint8Array(await artifact.arrayBuffer()),
+          artifactName,
+          new Uint8Array(await content.arrayBuffer()),
         );
         return;
       }
       if (typeof URL.createObjectURL !== "function") {
         throw new ApiError(0, "当前窗口无法下载报告产物。");
       }
-      const url = URL.createObjectURL(artifact);
+      const url = URL.createObjectURL(content);
       const download = document.createElement("a");
       download.href = url;
-      download.download = artifactName(reference);
+      download.download = artifactName;
       download.click();
       window.setTimeout(() => URL.revokeObjectURL(url), 0);
     } catch (reason) {
@@ -463,6 +477,7 @@ export function App({ api }: AppProps) {
           ) : report ? (
             <article className="report-content">
               <ReactMarkdown
+                remarkPlugins={[remarkGfm]}
                 components={{
                   img: (props) => (
                     <ReportImage api={api} taskId={task.id} {...props} />
