@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from threading import Lock, RLock
 from typing import Any
 
+from repobrief.application.desktop.diagnostics import safe_diagnostic
 from repobrief.application.desktop.models import (
     MAX_PAGES,
     TaskEvent,
@@ -205,6 +206,19 @@ class TaskService:
                 self._preflights.pop(task_id, None)
             return recovered
 
+    def shutdown(self) -> None:
+        """Persist app-close cancellation before releasing the worker process."""
+
+        with self._lock:
+            active_task_ids = [
+                task.id
+                for task in self.store.list_tasks()
+                if task.state in {"validating", "running"}
+            ]
+        for task_id in active_task_ids:
+            self.cancel(task_id)
+        self.worker.close()
+
     def _on_worker_message(self, task_id: str, message: WorkerMessage) -> None:
         request_worker_cancel = False
         with self._lock:
@@ -246,10 +260,11 @@ class TaskService:
         if outcome.status in {"completed", "partial"}:
             return self._publish_outcome(task, outcome)
 
-        failed = self._fail_task(task, self._timestamp(), "Worker reported failure.")
-        # WorkerOutcome has no diagnostic or staging fields for failures, so
-        # this layer can only persist a safe generic reason and clean known
-        # task staging; richer failure evidence requires a worker-port change.
+        failed = self._fail_task(
+            task,
+            self._timestamp(),
+            outcome.diagnostic or "Worker reported failure.",
+        )
         self._cleanup(task.id)
         self._with_preflight(failed)
         return False
@@ -313,7 +328,7 @@ class TaskService:
     ) -> TaskRecord:
         failed = replace(
             transition_task(task, "failed", timestamp),
-            error=diagnostic[:500],
+            error=safe_diagnostic(diagnostic),
         )
         failed = self.store.update_task(failed)
         self._append_event(failed.id, "failed", failed.updated_at)

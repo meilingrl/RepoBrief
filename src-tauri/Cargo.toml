@@ -1,0 +1,19 @@
+[package]
+name = "repobrief-desktop"
+version = "0.1.0"
+description = "RepoBrief internal desktop application"
+authors = ["RepoBrief contributors"]
+edition = "2024"
+
+[lib]
+name = "repobrief_desktop"
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.5.6", features = [] }
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+tauri = { version = "2.11.1", features = [] }
+tauri-plugin-dialog = "2.4.0"

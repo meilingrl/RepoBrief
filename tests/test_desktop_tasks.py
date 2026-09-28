@@ -93,6 +93,22 @@ class CompleteBackendFactory:
         return CompleteBackend()
 
 
+class FailingBackend:
+    def collect(self, request: ReportRequest) -> Path:
+        del request
+        raise RuntimeError(
+            "GitHub request failed token=ghp_super_secret at /Users/jpam/private.json"
+        )
+
+    def analyze(self, request: ReportRequest, selection: Path) -> ReportResult:
+        raise AssertionError("collection failure must not continue to analysis")
+
+
+class FailingBackendFactory:
+    def __call__(self) -> FailingBackend:
+        return FailingBackend()
+
+
 def _wait_for_release(release: Event) -> None:
     release.wait(timeout=10)
 
@@ -270,6 +286,33 @@ def test_worker_forwards_only_actual_report_phases_without_paths(
     assert [
         message.status for message in received if isinstance(message, WorkerOutcome)
     ] == ["completed"]
+
+
+def test_worker_reports_a_sanitized_failure_reason(tmp_path: Path) -> None:
+    worker = DesktopWorker(
+        backend_factory=FailingBackendFactory(),
+        workspace=ControlledWorkspace(tmp_path),
+        context=get_context("spawn"),
+    )
+    received: list[ProgressEvent | WorkerOutcome] = []
+    terminal = ThreadEvent()
+
+    def on_message(message: ProgressEvent | WorkerOutcome) -> None:
+        received.append(message)
+        if isinstance(message, WorkerOutcome):
+            terminal.set()
+
+    worker.start(task(), on_message)
+
+    assert terminal.wait(timeout=10)
+    outcome = next(
+        message for message in received if isinstance(message, WorkerOutcome)
+    )
+    assert outcome.status == "failed"
+    assert outcome.diagnostic is not None
+    assert outcome.diagnostic.startswith("GitHub request failed")
+    assert "ghp_super_secret" not in outcome.diagnostic
+    assert "/Users/jpam" not in outcome.diagnostic
 
 
 def test_successful_worker_outcome_keeps_controlled_result_and_handoff(
@@ -567,12 +610,16 @@ class ServiceWorker:
     def __init__(self) -> None:
         self.callbacks: dict[str, object] = {}
         self.cancelled: list[str] = []
+        self.close_calls = 0
 
     def start(self, task: TaskRecord, callback: object) -> None:
         self.callbacks[task.id] = callback
 
     def cancel(self, task_id: str) -> None:
         self.cancelled.append(task_id)
+
+    def close(self) -> None:
+        self.close_calls += 1
 
     def emit(self, task_id: str, message: ProgressEvent | WorkerOutcome) -> None:
         self.callbacks[task_id](message)  # type: ignore[operator]
@@ -1119,3 +1166,17 @@ def test_task_service_recover_startup_interrupts_and_discards_active_staging(
     assert store.get_task(task.id).state == "interrupted"
     assert workspace.discarded == [task.id]
     assert service.list_events(task.id)[-1].phase == "interrupted"
+
+
+def test_task_service_shutdown_cancels_active_task_and_closes_worker(
+    tmp_path: Path,
+) -> None:
+    service, store, worker, workspace = make_service(tmp_path)
+    task = service.submit(service_request())
+
+    service.shutdown()
+
+    assert store.get_task(task.id).state == "cancelled"
+    assert worker.cancelled == [task.id]
+    assert worker.close_calls == 1
+    assert workspace.discarded == [task.id]

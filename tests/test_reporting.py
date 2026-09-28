@@ -4,6 +4,7 @@ from pathlib import Path
 
 from repobrief.adapters.rendering.charts import generate_charts
 from repobrief.adapters.rendering.markdown import (
+    markdown_escape,
     relative_markdown_link,
     scalar_metric_text,
 )
@@ -103,3 +104,11 @@ def test_report_links_are_relative(tmp_path: Path) -> None:
 
     assert link == "../../../../data/processed/repo/snapshot/analysis/metrics.json"
     assert not link.startswith("/")
+
+
+def test_dynamic_report_text_cannot_create_markdown_links() -> None:
+    value = "[click](https://untrusted.example) | `code`"
+
+    assert markdown_escape(value) == (
+        r"\[click\]\(https://untrusted.example\) \| \`code\`"
+    )

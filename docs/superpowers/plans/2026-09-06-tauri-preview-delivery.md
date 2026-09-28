@@ -1,6 +1,13 @@
 # Tauri Preview Delivery Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **Historical full-preview plan, not a current checklist.** No Tauri workspace, sidecar server,
+> package, preview disclosure set or clean-machine acceptance evidence exists on the current
+> baseline. Keep the lifecycle, least-privilege, privacy, licensing and installation constraints,
+> but implement the narrower internal vertical increment first as defined in
+> `docs/next-iteration.md`.
+>
+> The original checkboxes, task order and commit commands below are retained as historical
+> evidence. Do not execute them without a newly approved, vertically scoped implementation plan.
 
 **Goal:** Integrate the backend and dossier UI into a secure Tauri 2 Apple-Silicon macOS desktop preview, validate the Python sidecar packaging form, and produce an unsigned invite-only DMG with explicit privacy, license, installation, and manual acceptance materials.
 

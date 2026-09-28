@@ -3,13 +3,34 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from repobrief.application.desktop.models import SnapshotRecord
 
 IntegrityStatus = Literal["verified", "unverified", "missing"]
+ReportArtifactName = Literal[
+    "commits_by_month.png",
+    "open_issue_age_distribution.png",
+    "commits.csv",
+    "open_issues.csv",
+    "closed_issues.csv",
+    "releases.csv",
+    "metrics.json",
+    "analysis-metadata.json",
+]
+
+REPORT_ARTIFACT_PREFIXES: dict[ReportArtifactName, str] = {
+    "commits_by_month.png": "output/",
+    "open_issue_age_distribution.png": "output/",
+    "commits.csv": "processed/",
+    "open_issues.csv": "processed/",
+    "closed_issues.csv": "processed/",
+    "releases.csv": "processed/",
+    "metrics.json": "processed/",
+    "analysis-metadata.json": "processed/",
+}
 
 
 class _SnapshotPaths(Protocol):
@@ -32,6 +53,12 @@ class _SnapshotWorkspace(Protocol):
 
     def read_snapshot_manifest(self, snapshot_id: str) -> dict[str, Any]: ...
 
+    def read_snapshot_report(self, snapshot_id: str) -> str: ...
+
+    def read_snapshot_report_artifact(
+        self, snapshot_id: str, artifact: ReportArtifactName
+    ) -> tuple[str, bytes]: ...
+
     def export_snapshot_archive(self, snapshot_id: str) -> Path: ...
 
     def snapshot_usage(self, snapshot_id: str) -> Any: ...
@@ -49,6 +76,28 @@ class SnapshotNotFoundError(LookupError):
 
 class SnapshotIntegrityError(ValueError):
     """Raised when an operation requires verified evidence."""
+
+
+class SnapshotArtifactNotFoundError(LookupError):
+    """Raised when a report does not declare the requested artifact."""
+
+
+@dataclass(frozen=True)
+class SnapshotReport:
+    """A verified snapshot report without exposing controlled filesystem paths."""
+
+    snapshot_id: str
+    integrity: Literal["verified"]
+    markdown: str
+
+
+@dataclass(frozen=True)
+class SnapshotArtifact:
+    """One verified report-linked artifact without filesystem paths."""
+
+    snapshot_id: str
+    path: str
+    content: bytes = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -149,6 +198,42 @@ class SnapshotService:
                 f"快照校验状态为 {inspection.status}: {snapshot.id}"
             )
         return self.workspace.export_snapshot_archive(snapshot.id)
+
+    def report(self, snapshot_id: str) -> SnapshotReport:
+        """Return Markdown only after the immutable snapshot verifies."""
+
+        snapshot = self._snapshot(snapshot_id)
+        inspection = self.verify(snapshot.id)
+        if inspection.status != "verified":
+            raise SnapshotIntegrityError(
+                f"快照校验状态为 {inspection.status}: {snapshot.id}"
+            )
+        try:
+            markdown = self.workspace.read_snapshot_report(snapshot.id)
+        except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
+            raise SnapshotIntegrityError("无法安全读取事实报告") from error
+        return SnapshotReport(snapshot.id, "verified", markdown)
+
+    def report_artifact(
+        self, snapshot_id: str, artifact: ReportArtifactName
+    ) -> SnapshotArtifact:
+        """Read one verified artifact from the fixed desktop product contract."""
+
+        snapshot = self._snapshot(snapshot_id)
+        inspection = self.verify(snapshot.id)
+        if inspection.status != "verified":
+            raise SnapshotIntegrityError(
+                f"快照校验状态为 {inspection.status}: {snapshot.id}"
+            )
+        try:
+            path, content = self.workspace.read_snapshot_report_artifact(
+                snapshot.id, artifact
+            )
+        except FileNotFoundError as error:
+            raise SnapshotArtifactNotFoundError("report artifact not found") from error
+        except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
+            raise SnapshotIntegrityError("无法安全读取报告产物") from error
+        return SnapshotArtifact(snapshot.id, path, content)
 
     def delete_preview(self, snapshot_id: str) -> DeletePreview:
         """Calculate deletion impact before moving any evidence."""

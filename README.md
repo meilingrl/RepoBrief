@@ -13,20 +13,19 @@ RepoBrief 不给项目打分，不判断项目“健康”与否，也不替用�
 
 ## 当前状态
 
-MVP 已于 2026-09-03 获得用户验收通过，基线标签为 `v0.1`。
-当前不足与后续顺序见 [简明改进清单](docs/known-limitations.md)。
-后续开发分支已增加一键运行入口；未发布变更见 [版本记录](CHANGELOG.md)，
-不覆盖 `v0.1` 的原有行为。
+`v0.1` MVP 已于 2026-09-03 通过产品验收；它仍是统计口径和命令行行为的历史基线。
+当前状态、近期增量和验收边界只维护在 [下一迭代](docs/next-iteration.md)。重要
+实现变化见 [版本记录](CHANGELOG.md)，不移动或覆盖 `v0.1`。
 
-2026-09-04 起按模块化单体维护：业务规则、应用用例、网络/存储/展示适配器与
-命令行分离，图形界面将复用应用服务。见 [当前架构](docs/architecture.md) 与
-[前端选型](docs/frontend-options.md)。用户已确认 React + TypeScript + Vite、FastAPI
-以及 Tauri 2 桌面外壳；前端、接口服务和桌面安装包尚未实现。
+当前基线已实现模块化 Python 核心、任务与事件持久化、单 worker、恢复／取消、不可变
+证据快照及受控报告读取，并贯通 FastAPI、React/Vite、Tauri 2 与 Python sidecar。首个
+Apple Silicon macOS 内部图形闭环已于 2026-09-26 完成产品验收：可提交单个公开仓库、
+查看真实状态与失败原因、阅读报告及保存两个 JSON 追溯产物，刷新可恢复已知终态，退出
+后不遗留本轮后台进程。
 
-项目已在 2026-08-14 完成 **MVP 需求基线和技术设计**。公开仓库数据采集、
-原始 JSON、分页、限流、缓存、采集清单、数据清洗、处理后 CSV、核心统计、
-两张图表和中文 Markdown 事实报告已经实现并通过离线测试。已确认的产品与统计
-口径记录在需求、数据定义和 ADR 中；代码实现不得静默偏离这些文档。
+这仍是内部开发环境验证版，不是可分发产品。完整退出后的任务自动恢复、分发环境 sidecar
+资源解析、安装包、签名／公证，以及隐私、许可证、安全和真实安装环境验收仍未完成；对外
+受邀预览必须作为独立增量重新确认范围。CI 配置也不等于远程 workflow 已实际通过。
 
 ## 第一版目标
 
@@ -188,25 +187,38 @@ JSON，而不产生两套互相矛盾的算法。
 - 分页上限、限流、请求失败或关键字段缺失会产生“部分数据”或“不可用”。它们不
   等于真实零值；请先查看报告顶部的完整性摘要。
 
-## 文档导航
+## 文档入口
 
-- [产品需求](docs/requirements.md)
+日常开发从以下文件开始：
+
+- [当前状态、近期增量与两类验收门槛](docs/next-iteration.md)
+- [产品需求与稳定验收合同](docs/requirements.md)
 - [数据口径](docs/data-definitions.md)
-- [MVP 技术设计](docs/technical-design.md)
-- [当前模块化架构](docs/architecture.md)
-- [前端技术与交付形态](docs/frontend-options.md)
-- [Web 与桌面共享技术栈决策](docs/decisions/0004-shared-web-desktop-stack.md)
-- [Tauri 2 桌面外壳决策](docs/decisions/0005-tauri-desktop-shell.md)
-- [桌面预览版产品基线](docs/decisions/0006-desktop-preview-product-baseline.md)
-- [桌面预览版设计规格](docs/superpowers/specs/2026-09-06-desktop-preview-design.md)
-- [MVP 验收记录](docs/acceptance.md)
-- [当前不足与改进顺序](docs/known-limitations.md)
-- [下一维护迭代与验收](docs/next-iteration.md)
-- [版本记录](CHANGELOG.md)
-- [初始产品范围](docs/decisions/0001-initial-product-scope.md)
-- [MVP 统计与交付口径](docs/decisions/0002-mvp-statistics-and-delivery.md)
-- [后续路线图](docs/roadmap.md)
-- [开发约定](CONTRIBUTING.md)
+- [当前模块职责与演进约束](docs/architecture.md)
+- [开发、测试与协作约定](CONTRIBUTING.md)
+- [重要实现变化](CHANGELOG.md)
+
+<details>
+<summary>历史、决策与方向性材料</summary>
+
+- MVP 基线：[技术设计](docs/technical-design.md)、[验收记录](docs/acceptance.md)、
+  [初始产品范围](docs/decisions/0001-initial-product-scope.md)、
+  [统计与交付口径](docs/decisions/0002-mvp-statistics-and-delivery.md)。
+- 架构与技术选型：[模块化边界](docs/decisions/0003-modular-core-and-ui-boundaries.md)、
+  [共享 Web/桌面栈](docs/decisions/0004-shared-web-desktop-stack.md)、
+  [Tauri 2 桌面外壳](docs/decisions/0005-tauri-desktop-shell.md)、
+  [前端技术与交付形态](docs/frontend-options.md)。
+- 完整桌面预览基线：[产品决策](docs/decisions/0006-desktop-preview-product-baseline.md)、
+  [设计规格](docs/superpowers/specs/2026-09-06-desktop-preview-design.md)。
+- 历史实施计划：[桌面后端基础](docs/superpowers/plans/2026-09-06-desktop-backend-foundation.md)、
+  [React 界面](docs/superpowers/plans/2026-09-06-dossier-react-interface.md)、
+  [Tauri 预览交付](docs/superpowers/plans/2026-09-06-tauri-preview-delivery.md)。
+- 方向性材料：[历史不足清单定位](docs/known-limitations.md)、
+  [路线图](docs/roadmap.md)。
+
+以上材料用于追溯决策和约束，不替代当前状态页，也不作为逐项执行清单。
+
+</details>
 
 ## 项目结构
 
@@ -216,11 +228,19 @@ RepoBrief/
 ├── collect.py                 # 旧采集入口与兼容导出
 ├── analyze.py                 # 旧分析入口与兼容导出
 ├── repobrief/                 # 可复用 Python 包
-│   ├── runtime.py            # 本地适配器装配
+│   ├── runtime.py            # CLI 本地适配器装配
+│   ├── desktop_runtime.py    # 桌面服务、worker 与工作区装配
+│   ├── desktop_sidecar.py    # 本机 FastAPI sidecar 启动入口
+│   ├── api/                  # 最小本机任务与报告路由
 │   ├── cli/                  # 命令行交互
 │   ├── application/          # 用例、请求、结果、进度事件
+│   │   └── desktop/           # 任务、worker、快照的应用契约
 │   ├── domain/               # 清洗、指标、输入与质量规则
-│   └── adapters/             # GitHub、存储、图表和报告
+│   └── adapters/             # GitHub、存储、图表、报告和桌面持久化
+│       └── desktop/           # SQLite、worker、受控证据工作区
+├── src/                       # React 单仓库桌面界面与 API client
+├── src-tauri/                 # Tauri 外壳、sidecar 生命周期与原生保存桥接
+├── package.json               # 前端与 Tauri 开发命令
 ├── requirements.txt          # 运行依赖
 ├── requirements-dev.txt      # 测试与代码检查依赖
 ├── README.md
@@ -228,8 +248,8 @@ RepoBrief/
 ├── docs/
 │   ├── requirements.md
 │   ├── data-definitions.md
-│   ├── technical-design.md
-│   ├── roadmap.md
+│   ├── next-iteration.md      # 当前状态与近期增量唯一入口
+│   ├── architecture.md
 │   └── decisions/
 ├── data/
 │   ├── raw/                   # API 原始数据，不提交仓库
@@ -239,5 +259,6 @@ RepoBrief/
 └── tests/                     # 固定响应与离线自动化测试
 ```
 
-说明：MVP 主链路已经实现。运行与开发直接依赖已按 2026-08-14 的双仓库真实
-验收环境锁定为精确版本；验收证据见 `docs/acceptance.md`。
+说明：CLI 的 MVP 主链路与内部图形闭环已经实现；HTTP、React、Tauri 和开发环境 sidecar
+已于 2026-09-26 完成目标机产品验收，但安装包与分发环境 sidecar 尚未交付。历史验收证据见
+`docs/acceptance.md`，当前状态以 `docs/next-iteration.md` 为准。

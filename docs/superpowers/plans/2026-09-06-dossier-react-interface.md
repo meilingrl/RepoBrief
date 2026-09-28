@@ -1,6 +1,12 @@
 # Dossier React Interface Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **Historical full-preview plan, not a current checklist.** No `frontend/` implementation exists
+> on the current baseline. Preserve its accessibility, fact-rendering, credential and path-safety
+> constraints, but select only the components needed for the vertical increment in
+> `docs/next-iteration.md`; do not scaffold every page before a usable flow exists.
+>
+> The original checkboxes, task order and commit commands below are retained as historical
+> evidence. Do not execute them without a newly approved, vertically scoped implementation plan.
 
 **Goal:** Build the Chinese-first, accessible “档案室” React interface that lets a user create, follow, inspect, verify, and export the factual research snapshots supplied by the desktop backend.
 

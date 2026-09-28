@@ -184,3 +184,21 @@ def test_cli_launchers_keep_help_contract():
         )
         assert result.returncode == 0, result.stderr
         assert "usage:" in result.stdout
+
+
+def test_platform_neutral_ci_excludes_macos_desktop_integration_tests():
+    workflow = (ROOT / ".github" / "workflows" / "quality.yml").read_text(
+        encoding="utf-8"
+    )
+    platform_neutral_command = workflow.split(
+        "Unit, integration, architecture, and behavior contracts (platform-neutral)",
+        maxsplit=1,
+    )[1]
+
+    for macos_only_test in (
+        "tests/test_api.py",
+        "tests/test_desktop_sidecar.py",
+        "tests/test_desktop_workspace.py",
+        "tests/test_desktop_snapshots.py",
+    ):
+        assert f"--ignore={macos_only_test}" in platform_neutral_command
