@@ -291,8 +291,9 @@ Discovery Digest 的设计存在于其他分支，是未来候选，不是当前
 Apple Silicon macOS 内部开发版完全退出并重新启动后，用户无需旧会话的
 `sessionStorage` 即可发现近期持久化任务，选择任务查看真实状态、失败原因，并重新
 打开仍可用的事实报告。本增量只恢复任务记录、状态和已有产物访问，不自动续跑或一键
-重跑。强制终止时仍活动的任务由启动恢复标为 `interrupted`；正常退出按既有取消语义
-处理。
+重跑。正常退出，或 Tauri 拥有者消失但 sidecar 完成关闭时，仍活动的任务按既有语义
+记为 `cancelled`；只有 sidecar 未写终态、数据库仍留活动记录时，启动恢复才标为
+`interrupted`。
 
 历史响应必须由服务端硬性限制为最近更新的 50 条任务，按 `updated_at` 降序并以
 任务 ID 降序稳定打破同时间并列；不因前端请求扩大上限。每项只含任务 ID、公开仓库、
@@ -301,7 +302,8 @@ Apple Silicon macOS 内部开发版完全退出并重新启动后，用户无需
 用户打开条目后可通过既有任务详情和已校验报告／固定产物契约阅读；列表状态不是绕过
 重新校验的凭证。
 
-验收必须覆盖：新会话在清空旧 `sessionStorage` 后发现历史并重开报告；强制终止后
+验收必须覆盖：新会话在清空旧 `sessionStorage` 后发现历史并重开报告；Tauri 拥有者
+消失而 sidecar 完成关闭时的 `cancelled`，以及 sidecar 硬崩溃且未写终态后的
 `interrupted`；缺失快照和完整性失败的清晰状态与拒绝渲染；空列表；新任务创建；
 `metrics.json` 和 `analysis-metadata.json` 原生保存；正常／异常退出清理；API 会话、
 来源、固定产物名和任意路径边界。完成相关 Python、React、Rust 检查及真实 Tauri

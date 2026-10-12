@@ -107,9 +107,9 @@ Apple Silicon macOS 启动应用
 `sessionStorage` 就能发现近期持久化任务，并重新打开仍可用的事实报告。此增量尚未实现，
 也尚未经过目标机器产品签收。后端从 SQLite 提供按最后更新时间倒序、硬上限 50 条的
 任务摘要；列表展示仓库、时间、真实状态、失败原因和报告可用状态。点击条目读取现有
-任务详情；只有经现有快照完整性校验的报告才可显示。活动任务在强制终止后经启动恢复
-变成 `interrupted`；正常退出仍按现有取消与进程清理流程处理。不自动续跑，也不提供
-一键重跑。
+任务详情；只有经现有快照完整性校验的报告才可显示。正常退出，或 Tauri 拥有者消失但
+sidecar 仍能正常关闭时，活动任务保持既有 `cancelled` 语义；只有 sidecar 未写入终态、
+数据库仍留活动记录时，下次启动恢复才标为 `interrupted`。不自动续跑，也不提供一键重跑。
 
 本增量按[持久化历史设计](superpowers/specs/2026-10-12-persistent-task-history-design.md)
 和[实施计划](superpowers/plans/2026-10-12-persistent-task-history.md)执行。验收包括空列表、
@@ -119,7 +119,8 @@ Apple Silicon macOS 启动应用
 
 分页、搜索、筛选、删除、批量操作、快照对比、工作区切换、自动续跑／重跑、
 设置／Keychain、SSE／OpenAPI、安装包、签名、公证、受邀预览及其他平台不进入本增量。
-完整对外门槛仍见第 9.4 节。[项目改进任务清单](improvement-checklist.md)记录执行进度。
+完整对外门槛仍见[需求基线第 9.4 节](requirements.md#94-对外受邀预览验收合同)。
+[项目改进任务清单](improvement-checklist.md)记录执行进度。
 
 ## 内部图形闭环验收门槛
 
