@@ -63,7 +63,7 @@ assert [row.id for row in recent] == [row.id for row in all_rows[:50]]
 
 **Interfaces:** 消费 `TaskService.list_recent(50)` 与 `SnapshotService.verify(snapshot_id)`／`report(snapshot_id)`；生产 `GET /api/v1/tasks -> {"tasks": DesktopTaskSummary[]}`。`report_status` 由快照服务判断；无快照为 `not_published`，`verify` 为 `missing` 时是 `missing`，未通过校验或安全读取失败为 `invalid`，`report` 成功才是 `available`。
 
-- [ ] **Step 1: 先写失败 API 测试。** 用 `api_client()` 测空列表返回 `{"tasks": []}`；创建 51 条不同时间的终态 `TaskRecord`（例如 `replace(desktop_task(task_id=str(uuid4())), state="completed", updated_at=datetime(2026, 9, 20, tzinfo=timezone.utc) + timedelta(seconds=offset))`，相应导入 `uuid4`、`timedelta`），避免 `one_active_task` 冲突；断言接口只返回最近 50 条、顺序正确、每项键集严格等于七个摘要字段且没有 `events`、`markdown`、路径。可用报告夹具严格按现有 `tests/test_api.py` 顺序：`controlled_report_result()` → `workspace.publish_snapshot()` → `store.create_task(replace(task, state="completed"))` → `store.upsert_snapshot(snapshot)`。另造一项无快照任务；分别让测试替身的 `get_snapshot()` 对该快照返回 `None`、先用 `allow_owner_write(workspace.snapshots_root)` 再移走受控快照目录、对已封存报告先 `chmod(0o600)` 再篡改，断言四种摘要状态。对索引缺失、目录缺失和内容篡改分别请求既有报告详情，断言 404、409、409；列表可将前两者均报 `missing`。额外断言服务级列表读取异常产生可见失败，而非 200 空列表。在既有未授权来源与缺会话测试中加 `GET /api/v1/tasks`，断言 401／403／400 与已有路由一致。
+- [ ] **Step 1: 先写失败 API 测试。** 用 `api_client()` 测空列表返回 `{"tasks": []}`；创建 51 条不同时间的终态 `TaskRecord`（例如 `replace(desktop_task(task_id=str(uuid4())), state="completed", updated_at=datetime(2026, 9, 20, tzinfo=timezone.utc) + timedelta(seconds=offset))`，相应导入 `uuid4`、`timedelta`），避免 `one_active_task` 冲突；断言接口只返回最近 50 条、顺序正确、每项键集严格等于七个摘要字段且没有 `events`、`markdown`、路径。可用报告夹具严格按现有 `tests/test_api.py` 顺序：`controlled_report_result()` → `workspace.publish_snapshot()` → `store.create_task(replace(task, state="completed"))` → `store.upsert_snapshot(snapshot)`。另造一项无快照任务；分别让测试替身的 `get_snapshot()` 对该快照返回 `None`、仅对待移走的测试快照根 `source = workspace.snapshot_paths(snapshot.id).root` 调用 `allow_owner_write(source)` 后移动 `source`、对已封存报告先 `chmod(0o600)` 再篡改，断言四种摘要状态。不要调整 `snapshots_root` 或生产封存策略。对索引缺失、目录缺失和内容篡改分别请求既有报告详情，断言 404、409、409；列表可将前两者均报 `missing`。额外断言服务级列表读取异常产生可见失败，而非 200 空列表。在既有未授权来源与缺会话测试中加 `GET /api/v1/tasks`，断言 401／403／400 与已有路由一致。
 
 ```python
 body = client.get("/api/v1/tasks", headers=desktop_headers()).json()
@@ -121,102 +121,218 @@ function deferred<T>() {
 - [ ] **Step 2: 建立仅供验收的 Tauri 数据隔离。** 在 Apple Silicon macOS 记录芯片、macOS、Python／Node／Rust 版本和应用提交 SHA。`npm run tauri -- dev --help` 已在本基线核对支持 `--config <CONFIG>`，会与默认 Tauri config 合并 JSON／JSON5／TOML。验收者在同一终端运行以下命令，后台启动是为了让同一终端保留本次变量做路径守卫；新标识仅覆盖临时应用实例，临时 JSON 不提交：
 
 ```bash
-acceptance_dir="$(mktemp -d /tmp/repobrief-history.XXXXXX)"
+if ! acceptance_dir="$(mktemp -d /tmp/repobrief-history.XXXXXX)"; then exit 1; fi
+if ! created_acceptance_dir="$(cd "$acceptance_dir" && pwd -P)"; then exit 1; fi
 acceptance_id="com.repobrief.desktop.acceptance.r$(date +%Y%m%d%H%M%S)"
 printf '{"identifier":"%s"}\n' "$acceptance_id" > "$acceptance_dir/tauri.acceptance.conf.json"
-python -m json.tool "$acceptance_dir/tauri.acceptance.conf.json" >/dev/null
-test ! -e "$HOME/Library/Application Support/$acceptance_id"
+if ! python -m json.tool "$acceptance_dir/tauri.acceptance.conf.json" >/dev/null \
+    || [ -e "$HOME/Library/Application Support/$acceptance_id" ]; then
+  exit 1
+fi
 npm run tauri -- dev --config "$acceptance_dir/tauri.acceptance.conf.json" > "$acceptance_dir/tauri.log" 2>&1 &
 tauri_cli_pid=$!
 ```
 
-  应用启动后，在同一终端用 `ps -axo pid=,ppid=,pgid=,command= | rg 'repobrief.desktop_sidecar.*--workspace-root'` 找出该实例的 sidecar，记录其 `--workspace-root` 实际参数 `observed_workspace`、PID、PPID 和 PGID；`observed_app_data_dir` 为该路径的父目录。确认实际 `observed_workspace` 以 `$acceptance_id/workspace` 结尾，且 `observed_app_data_dir` 与常规 `~/Library/Application Support/com.repobrief.internal` 不同；同时确认该 sidecar PPID 是本次 Tauri 应用 PID。任一条件不符立即停止验收，不能修改快照。后续所有任务和快照只在这个新标识下创建，空状态也由这个初始空目录验证；切换 Git 工作树本身不能隔离应用数据。
+  应用启动后，在同一终端从进程表选出唯一一个 Python sidecar，其命令行 `--workspace-root` 必须指向本次隔离目录；输出它的 PID／PPID／PGID，并以 sidecar PPID 作为本次 Tauri PID。`observed_workspace` 同时须与这行的实际参数完全一致，`observed_app_data_dir` 为该路径的父目录。任一条件不符立即停止验收，不能修改快照。后续所有任务和快照只在这个新标识下创建，空状态也由这个初始空目录验证；切换 Git 工作树本身不能隔离应用数据。
 
 ```bash
 observed_workspace="$HOME/Library/Application Support/$acceptance_id/workspace"
 observed_app_data_dir="$(dirname "$observed_workspace")"
-test -f "$observed_workspace/tasks.sqlite3"
-test "$observed_app_data_dir" != "$HOME/Library/Application Support/com.repobrief.internal"
-expected_app_data_dir="$(cd "$HOME/Library/Application Support" && pwd -P)/$acceptance_id"
-test "$(cd "$observed_app_data_dir" && pwd -P)" = "$expected_app_data_dir"
-ps -axo pid=,ppid=,pgid=,command= | rg -F -- "--workspace-root $observed_workspace"
+require_acceptance_paths() {
+  case "$acceptance_id" in com.repobrief.desktop.acceptance.r[0-9]*) ;; *) return 1;; esac
+  case "$created_acceptance_dir" in /private/tmp/repobrief-history.*|/tmp/repobrief-history.*) ;; *) return 1;; esac
+  [ ! -L "$acceptance_dir" ] && [ -d "$acceptance_dir" ] || return 1
+  actual_acceptance_dir="$(cd "$acceptance_dir" && pwd -P)" || return 1
+  [ "$actual_acceptance_dir" = "$created_acceptance_dir" ] || return 1
+  data_base="$(cd "$HOME/Library/Application Support" && pwd -P)" || return 1
+  expected_app_data_dir="$data_base/$acceptance_id"
+  actual_app_data_dir="$(cd "$observed_app_data_dir" && pwd -P)" || return 1
+  actual_workspace="$(cd "$observed_workspace" && pwd -P)" || return 1
+  [ "$actual_app_data_dir" = "$expected_app_data_dir" ] \
+    && [ "$actual_app_data_dir" != "$data_base/com.repobrief.internal" ] \
+    && [ "$actual_workspace" = "$expected_app_data_dir/workspace" ] \
+    && [ "$observed_workspace" = "$HOME/Library/Application Support/$acceptance_id/workspace" ] \
+    && [ -f "$actual_workspace/tasks.sqlite3" ]
+}
+require_live_sidecar() {
+  case "$sidecar_pid:$sidecar_ppid:$sidecar_pgid:$tauri_pid" in
+    *[!0-9:]*|:*|*::*|*:) return 1;;
+  esac
+  [ "$sidecar_ppid" = "$tauri_pid" ] || return 1
+  ps -axo pid=,ppid=,pgid=,command= | awk \
+    -v pid="$sidecar_pid" -v ppid="$sidecar_ppid" -v pgid="$sidecar_pgid" \
+    -v root="$observed_workspace" '
+    $1 == pid && $2 == ppid && $3 == pgid && index($4, "python") &&
+      index($0, "-m repobrief.desktop_sidecar") {
+      argument = "--workspace-root " root
+      at = index($0, argument)
+      next_char = substr($0, at + length(argument), 1)
+      if (at && (next_char == "" || next_char == " ")) matches++
+    }
+    END { exit matches != 1 }'
+}
+if ! require_acceptance_paths; then exit 1; fi
+if ! sidecar_row="$(ps -axo pid=,ppid=,pgid=,command= | awk -v root="$observed_workspace" '
+  index($4, "python") && index($0, "-m repobrief.desktop_sidecar") {
+    argument = "--workspace-root " root
+    at = index($0, argument)
+    next_char = substr($0, at + length(argument), 1)
+    if (at && (next_char == "" || next_char == " ")) {
+      count++; row = $1 " " $2 " " $3
+    }
+  }
+  END { if (count == 1) print row; else exit 1 }')" || [ -z "$sidecar_row" ]; then exit 1; fi
+read -r sidecar_pid sidecar_ppid sidecar_pgid <<< "$sidecar_row"
+tauri_pid="$sidecar_ppid"
+if ! require_live_sidecar; then exit 1; fi
+printf 'isolated sidecar PID/PPID/PGID: %s\n' "$sidecar_row"
 ```
 
-  上述 `ps` 必须只匹配本次 sidecar，且命令行实际路径与预期路径完全一致；保留输出中的数字 PID／PPID／PGID 供后续故障注入，不能仅凭目录名推断路径。
+  `require_acceptance_paths` 在每次危险动作前重新规范化并核对本次 `mktemp`、实际工作区与常规标识；任何 `cd`／解析失败都返回失败。所有 `kill`、快照改写和 `rm -rf` 均放在调用该函数的成功分支，不能把独立 `test` 当执行门控。先用无副作用 stub 验证相同路径／进程守卫：正确路径仅记录一次，错误路径、常规应用目录、本次 `mktemp` 规范化路径不匹配、非数字 PID 均不得调用 stub；任一反例调用了 stub 就停止验收。
 
-- [ ] **Step 3: 完全退出与报告重开。** 在隔离实例中新建公开仓库任务，等待可用报告；完全退出应用，清除旧 WebView 的 `repobrief.latestTaskId`，确认上一轮 Tauri CLI／Vite 已退出后，用同一临时 config 重新运行 `npm run tauri -- dev --config "$acceptance_dir/tauri.acceptance.conf.json" > "$acceptance_dir/tauri.log" 2>&1 &` 并更新 `tauri_cli_pid=$!`。确认列表自动发现任务、打开 Markdown／图表，并通过系统对话框保存 `metrics.json` 与 `analysis-metadata.json`；再创建一个新任务并等待其报告可用，以排除提交回归并供 Step 5 使用。只保存到验收者指定的临时目标。
+```bash
+guard_marker="$acceptance_dir/guard-calls"
+: > "$guard_marker"
+record_if_safe() {
+  if require_acceptance_paths && require_live_sidecar; then
+    printf 'called\n' >> "$guard_marker"
+  else
+    return 1
+  fi
+}
+if ! record_if_safe; then exit 1; fi
+if (observed_workspace="$HOME/Library/Application Support/wrong/workspace"; record_if_safe); then exit 1; fi
+if (observed_app_data_dir="$HOME/Library/Application Support/com.repobrief.internal"; record_if_safe); then exit 1; fi
+if (created_acceptance_dir="/private/tmp/repobrief-history.not-this-run"; record_if_safe); then exit 1; fi
+if (sidecar_pid="not-a-pid"; record_if_safe); then exit 1; fi
+if [ "$(wc -l < "$guard_marker")" -ne 1 ]; then exit 1; fi
+```
+
+- [ ] **Step 3: 完全退出与报告重开。** 在隔离实例中新建公开仓库任务，等待可用报告；完全退出应用，清除旧 WebView 的 `repobrief.latestTaskId`，确认上一轮 Tauri CLI／Vite 已退出后，先运行 `if ! require_acceptance_paths; then exit 1; fi`，再用同一临时 config 重新运行 `npm run tauri -- dev --config "$acceptance_dir/tauri.acceptance.conf.json" > "$acceptance_dir/tauri.log" 2>&1 &` 并更新 `tauri_cli_pid=$!`。每次后续重启也先运行同一守卫，并重新观察 sidecar 进程行与 `tauri_pid`。确认列表自动发现任务、打开 Markdown／图表，并通过系统对话框保存 `metrics.json` 与 `analysis-metadata.json`；再创建一个新任务并等待其报告可用，以排除提交回归并供 Step 5 使用。只保存到验收者指定的临时目标。
 
 - [ ] **Step 4: 分开验证两种故障终态。** 先在该隔离实例创建一个仍在运行的任务，确认它处于 `validating`／`running`；只对已核实 PPID 的本次 Tauri 应用进程发送 `SIGKILL`，保留 sidecar 运行机会。等待 sidecar 父进程监控触发正常关闭及 worker 清理，确认上一轮 CLI／Vite 已退出，再用同一 config 重启，断言该任务是 `cancelled`，不是 `interrupted`，且没有自动续跑；若任务先自然终结则重新创建运行任务再验证。另新建一个运行任务，记录其 ID；从 `ps` 再次核实 sidecar 命令含本次 `observed_workspace`、PPID 为本次 Tauri PID、PGID 等于 sidecar PID 且只含此隔离实例的 sidecar／worker；若不符立即停止。向已核实的 sidecar 进程组发 `SIGKILL`，使其无法写关闭终态；确认整个组无存活进程且重启前 SQLite 中该任务仍是 `validating`／`running`。退出此时仍运行但已失去 sidecar 的 Tauri，再以相同 config 启动，断言该任务成为 `interrupted`、无自动续跑和孤儿进程。若任务已自然终结，重新创建运行任务再做注入；不可为了获得 `interrupted` 而改 `shutdown()` 或父进程监控行为。
 
-  对 owner 消失场景，从上一步进程表记录的 sidecar PPID 作为 `tauri_pid`，先用 `ps -p "$tauri_pid" -o command=` 确认属于本次实例，再执行 `/bin/kill -KILL "$tauri_pid"`；等待 sidecar／worker 均退出后才重启。对无终态场景，在同一隔离工作区新建运行任务，先用以下只读查询取得任务 ID，确认状态仍活动：
+  对 owner 消失场景，从上一步进程表记录 `sidecar_pid`、`sidecar_ppid`、`sidecar_pgid`，以 sidecar PPID 作为 `tauri_pid`。以下同一成功分支在发信号前重查路径、sidecar 行及 Tauri 可执行文件；匹配失败即退出，不会调用 `kill`。等待 sidecar／worker 均退出后才重启。
 
 ```bash
-crash_task_id="$(python - "$observed_workspace/tasks.sqlite3" <<'PYSQL'
+if require_acceptance_paths && require_live_sidecar \
+    && ps -p "$tauri_pid" -o command= | rg -q '/repobrief-desktop([[:space:]]|$)'; then
+  /bin/kill -KILL "$tauri_pid"
+else
+  exit 1
+fi
+```
+
+  对无终态场景，在同一隔离工作区新建运行任务，先用以下只读查询取得任务 ID，确认状态仍活动：
+
+```bash
+if ! require_acceptance_paths; then exit 1; fi
+if ! crash_task_id="$(python - "$observed_workspace/tasks.sqlite3" <<'PYSQL'
 import sqlite3, sys
 with sqlite3.connect(sys.argv[1]) as db:
     rows = db.execute("SELECT id FROM tasks WHERE state IN ('validating', 'running')").fetchall()
-assert len(rows) == 1, rows
+if len(rows) != 1:
+    raise SystemExit(f"expected exactly one active task, got {rows!r}")
 print(rows[0][0])
 PYSQL
-)"
-ps -axo pid=,ppid=,pgid=,command= | rg -F -- "--workspace-root $observed_workspace"
+)"; then exit 1; fi
+if ! ps -axo pid=,ppid=,pgid=,command= | rg -F -- "--workspace-root $observed_workspace"; then exit 1; fi
 ```
 
-  从该唯一进程行分别记录 `sidecar_pid`、`sidecar_ppid`、`sidecar_pgid` 和本次 `tauri_pid`。以下守卫均通过后才发信号；`ps` 的同 PGID 进程必须仅属本次隔离实例。`src-tauri/src/lib.rs::configure_sidecar_process_group()` 把 sidecar 设为独立进程组，故 PGID 应等于 sidecar PID。
+  从该唯一进程行分别记录 `sidecar_pid`、`sidecar_ppid`、`sidecar_pgid` 和本次 `tauri_pid`。`src-tauri/src/lib.rs::configure_sidecar_process_group()` 把 sidecar 设为独立进程组，故 PGID 应等于 sidecar PID。先读进程组成员供人工核对，再由同一成功分支重新验证其成员的父链确实归属本次 sidecar、任务仍活动，才发信号：
 
 ```bash
-case "$sidecar_pid:$sidecar_ppid:$sidecar_pgid:$tauri_pid" in *[!0-9:]*|"") exit 1;; esac
-test -n "$sidecar_pid" && test -n "$sidecar_ppid" && test -n "$sidecar_pgid" && test -n "$tauri_pid"
-test "$sidecar_pid" = "$sidecar_pgid"
-test "$sidecar_ppid" = "$tauri_pid"
-ps -axo pid=,ppid=,pgid=,command= | awk -v group="$sidecar_pgid" '$3 == group { print }'
+if ! require_acceptance_paths || ! require_live_sidecar \
+    || [ "$sidecar_pid" != "$sidecar_pgid" ]; then exit 1; fi
+if ! ps -axo pid=,ppid=,pgid=,command= | awk -v group="$sidecar_pgid" '$3 == group { print }'; then exit 1; fi
 ```
 
-  人工核对上一行输出只包含本次 sidecar／worker 之后，单独执行：
+  人工核对上一行输出只包含本次 sidecar／worker 之后，运行以下一个完整代码块。`require_isolated_group` 对每个组成员沿 PPID 链追到已核实的 sidecar PID；解析失败、缺少 leader 或出现其他父链均失败。`require_active_task` 再次读取本次数据库，确保强杀前没有终态。
 
 ```bash
-/bin/kill -KILL "-$sidecar_pgid"
-python - "$observed_workspace/tasks.sqlite3" "$crash_task_id" <<'PYSQL'
+require_isolated_group() {
+  [ "$sidecar_pid" = "$sidecar_pgid" ] || return 1
+  ps -axo pid=,ppid=,pgid=,command= | awk \
+    -v group="$sidecar_pgid" -v sidecar="$sidecar_pid" '
+    $3 == group { count++; parent[$1] = $2; if ($1 == sidecar) leader++ }
+    END {
+      if (leader != 1 || count < 1) exit 1
+      for (pid in parent) {
+        current = pid; hops = 0
+        while (current != sidecar && (current in parent) && hops <= count) {
+          current = parent[current]; hops++
+        }
+        if (current != sidecar) exit 1
+      }
+    }'
+}
+require_active_task() {
+  python - "$observed_workspace/tasks.sqlite3" "$crash_task_id" <<'PYSQL'
 import sqlite3, sys
 with sqlite3.connect(sys.argv[1]) as db:
     row = db.execute("SELECT state FROM tasks WHERE id = ?", (sys.argv[2],)).fetchone()
-assert row is not None and row[0] in {"validating", "running"}, row
+if row is None or row[0] not in {"validating", "running"}:
+    raise SystemExit(f"task no longer active: {row!r}")
 PYSQL
+}
+if require_acceptance_paths && require_live_sidecar \
+    && require_isolated_group && require_active_task; then
+  /bin/kill -KILL "-$sidecar_pgid"
+else
+  exit 1
+fi
+if ! require_active_task; then exit 1; fi
 ```
 
   执行后再次按 PGID 查进程表，必须无该组成员；再退出 Tauri 并重启。严禁把 SIGKILL 发给未经匹配的 PID／PGID。
 
-- [ ] **Step 5: 缺失与损坏快照。** 只对隔离环境中新建、已经发布的两份不同快照做故障注入。停止该 Tauri 实例后，先核对 `observed_workspace` 与本次标识及进程实参仍一致，再运行下面的测试专用脚本；它从该数据库取两条最近完成任务的快照 ID，确认 UUID、受控目录和 manifest 声明，才对第一份目录模拟缺失、对第二份报告模拟哈希损坏。只对本次测试目录解除必要 owner 写权限，沿用 `tests/test_desktop_snapshots.py` 的封存文件测试方法。重启后确认两项列表状态分别为 `missing`／`invalid`，打开既有报告端点均拒绝渲染（目录缺失和损坏为 409）；API 测试另覆盖索引缺失为 404。不得触碰常规应用标识的任何目录。
+- [ ] **Step 5: 缺失与损坏快照。** 只对隔离环境中新建、已经发布的两份不同快照做故障注入。停止该 Tauri 实例后，先核对 `observed_workspace` 与本次标识及进程实参仍一致，再运行下面的测试专用脚本；它从该数据库取两条最近完成任务的快照 ID，确认 UUID、受控目录和 manifest 声明，才对第一份目录模拟缺失、对第二份报告模拟哈希损坏。脚本所有路径、对象和内容检查都在首次写操作前完成；任一规范化或检查失败即退出。仅给待移动的 `missing` 测试快照根加 owner 写权限，再移动它；`invalid` 只调整测试报告文件权限，不调整父 `snapshots_root`，也不改变生产封存策略。重启后确认两项列表状态分别为 `missing`／`invalid`，打开既有报告端点均拒绝渲染（目录缺失和损坏为 409）；API 测试另覆盖索引缺失为 404。不得触碰常规应用标识的任何目录。
 
 ```bash
-test "$observed_workspace" = "$HOME/Library/Application Support/$acceptance_id/workspace"
-python - "$observed_workspace" "$acceptance_dir" "$acceptance_id" <<'PYFAULT'
-import json, sqlite3, stat, sys
+if ! require_acceptance_paths; then exit 1; fi
+python - "$observed_workspace" "$acceptance_dir" "$acceptance_id" "$created_acceptance_dir" <<'PYFAULT'
+import json, re, sqlite3, stat, sys
 from pathlib import Path, PurePosixPath
 from uuid import UUID
 
 workspace = Path(sys.argv[1]).resolve(strict=True)
 scratch = Path(sys.argv[2]).resolve(strict=True)
-assert workspace.name == "workspace" and workspace.parent.name == sys.argv[3]
+identifier = sys.argv[3]
+created_scratch = Path(sys.argv[4]).resolve(strict=True)
+data_base = (Path.home() / "Library/Application Support").resolve(strict=True)
+if not re.fullmatch(r"com\.repobrief\.desktop\.acceptance\.r\d{14}", identifier):
+    raise SystemExit("invalid acceptance identifier")
+if workspace != data_base / identifier / "workspace" or identifier == "com.repobrief.internal":
+    raise SystemExit("workspace is not the isolated app data directory")
+if scratch != created_scratch or scratch.parent != Path("/tmp").resolve(strict=True):
+    raise SystemExit("scratch is not this run's mktemp directory")
 snapshots = (workspace / "snapshots").resolve(strict=True)
-assert snapshots.parent == workspace
+if snapshots.parent != workspace:
+    raise SystemExit("snapshot parent mismatch")
 with sqlite3.connect(workspace / "tasks.sqlite3") as db:
     rows = db.execute("SELECT snapshot_id FROM tasks WHERE state IN ('completed', 'partial') AND snapshot_id IS NOT NULL ORDER BY updated_at DESC, id DESC LIMIT 2").fetchall()
-assert len(rows) == 2 and rows[0][0] != rows[1][0], rows
+if len(rows) != 2 or rows[0][0] == rows[1][0]:
+    raise SystemExit(f"expected two different completed snapshots, got {rows!r}")
 missing_id, invalid_id = (row[0] for row in rows)
-assert all(UUID(value).version == 4 for value in (missing_id, invalid_id))
+if not all(UUID(value).version == 4 for value in (missing_id, invalid_id)):
+    raise SystemExit("snapshot identifier is not UUIDv4")
 missing = snapshots / missing_id
 invalid = snapshots / invalid_id
-assert missing.resolve(strict=True).parent == snapshots
-assert invalid.resolve(strict=True).parent == snapshots
+if missing.is_symlink() or missing.resolve(strict=True).parent != snapshots:
+    raise SystemExit("missing snapshot root escapes isolated snapshots")
+if invalid.is_symlink() or invalid.resolve(strict=True).parent != snapshots:
+    raise SystemExit("invalid snapshot root escapes isolated snapshots")
 manifest = json.loads((invalid / "snapshot-manifest.json").read_text(encoding="utf-8"))
 paths = [item["path"] for item in manifest["files"] if item["path"].startswith("output/") and item["path"].endswith("/report.md")]
-assert len(paths) == 1 and not PurePosixPath(paths[0]).is_absolute()
+if len(paths) != 1 or PurePosixPath(paths[0]).is_absolute() or ".." in PurePosixPath(paths[0]).parts:
+    raise SystemExit("manifest report path is not a single confined file")
 report = invalid / paths[0]
-assert report.resolve(strict=True).is_relative_to(invalid.resolve(strict=True))
+if report.is_symlink() or not report.is_file() or not report.resolve(strict=True).is_relative_to(invalid.resolve(strict=True)):
+    raise SystemExit("report escapes invalid snapshot")
 destination = scratch / ("missing-" + missing_id)
-assert not destination.exists()
-snapshots.chmod(stat.S_IMODE(snapshots.stat().st_mode) | stat.S_IWUSR)
+if destination.exists() or destination.is_symlink():
+    raise SystemExit("destination already exists")
+missing.chmod(stat.S_IMODE(missing.stat().st_mode) | stat.S_IWUSR)
 missing.rename(destination)
 report.chmod(stat.S_IMODE(report.stat().st_mode) | stat.S_IWUSR)
 report.write_bytes(report.read_bytes() + b"\\nacceptance-tamper\\n")
@@ -227,11 +343,13 @@ PYFAULT
 - [ ] **Step 6: 清理与记录。** 正常退出并确认该实例 Tauri、sidecar、worker、Vite 无残留。清理前再次核对 `observed_app_data_dir` 的实际规范化路径严格等于 `$HOME/Library/Application Support/$acceptance_id`，且与 `com.repobrief.internal` 的目录不同；只删除本次测试标识对应的数据目录和本次 `/tmp` 临时 config 目录。若路径不完全相等则保留数据并报告，禁止扩大删除范围。在 `docs/acceptance.md` 记录每种操作、实际终态、目录隔离证据、环境、构建 SHA、明显性能异常及限制；产品负责人签收前，`docs/next-iteration.md` 仍标“尚未签收”，清单保持未勾选，签收后才更新事实入口。
 
 ```bash
-expected_app_data_dir="$(cd "$HOME/Library/Application Support" && pwd -P)/$acceptance_id"
-actual_app_data_dir="$(cd "$observed_app_data_dir" && pwd -P)"
-test "$actual_app_data_dir" = "$expected_app_data_dir"
-test "$actual_app_data_dir" != "$HOME/Library/Application Support/com.repobrief.internal"
-/bin/rm -rf "$actual_app_data_dir" "$acceptance_dir"
+if require_acceptance_paths \
+    && [ "$actual_app_data_dir" = "$expected_app_data_dir" ] \
+    && [ "$actual_acceptance_dir" = "$created_acceptance_dir" ]; then
+  /bin/rm -rf -- "$actual_app_data_dir" "$actual_acceptance_dir"
+else
+  exit 1
+fi
 ```
 
 - [ ] **Step 7: 提交。** 审查 `git status --short` 和所有差异，仅暂存经验证的修复、测试与验收文档，运行 `git diff --cached --check`，提交 `test: verify persistent task history in Tauri`（若只有验收文档则用 `docs: record persistent task history acceptance`）。记录所有 SHA、剩余变更和远程同步状态；本计划不授权推送或对外发布。
