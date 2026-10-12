@@ -45,6 +45,27 @@ describe("createDesktopApi", () => {
     );
   });
 
+  it("discovers persisted tasks through the authenticated list route", async () => {
+    const fetchRequest = vi.fn().mockResolvedValue(new Response(
+      JSON.stringify({ tasks: [] }),
+      { headers: { "Content-Type": "application/json" } },
+    ));
+    vi.stubGlobal("fetch", fetchRequest);
+    const api = createDesktopApi({
+      baseUrl: "http://127.0.0.1:43120/",
+      sessionToken: "private-desktop-session",
+    });
+
+    expect(await api.listTasks()).toEqual({ tasks: [] });
+    expect(fetchRequest).toHaveBeenCalledWith(
+      "http://127.0.0.1:43120/api/v1/tasks",
+      { headers: {
+        "Content-Type": "application/json",
+        "X-RepoBrief-Session": "private-desktop-session",
+      } },
+    );
+  });
+
   it("reads an application/json report artifact without consuming its response body twice", async () => {
     const fetchRequest = vi.fn().mockResolvedValue(
       new Response('{"score":1}', {

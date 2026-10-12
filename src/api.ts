@@ -22,6 +22,18 @@ export type DesktopTaskPhase =
   | "cancelled"
   | "interrupted";
 
+export type DesktopReportStatus = "available" | "not_published" | "missing" | "invalid";
+
+export interface DesktopTaskSummary {
+  id: string;
+  repository: string;
+  state: DesktopTaskState;
+  created_at: string;
+  updated_at: string;
+  error: string | null;
+  report_status: DesktopReportStatus;
+}
+
 export interface DesktopSession {
   baseUrl: string;
   sessionToken: string;
@@ -63,6 +75,7 @@ export type ReportArtifactName =
 
 export interface DesktopApi {
   health(): Promise<void>;
+  listTasks(): Promise<{ tasks: DesktopTaskSummary[] }>;
   submitTask(repository: string): Promise<DesktopTask>;
   getTask(taskId: string): Promise<DesktopTask>;
   getReport(taskId: string): Promise<DesktopReport>;
@@ -151,6 +164,9 @@ export function createDesktopApi(session: DesktopSession): DesktopApi {
   return {
     health() {
       return request<void>("/health");
+    },
+    listTasks() {
+      return request<{ tasks: DesktopTaskSummary[] }>("/api/v1/tasks");
     },
     submitTask(repository) {
       return request<DesktopTask>("/api/v1/tasks", {

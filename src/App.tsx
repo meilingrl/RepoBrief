@@ -6,6 +6,7 @@ import {
   useCallback,
   useEffect,
   useState,
+  useRef,
 } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -14,13 +15,14 @@ import {
   ApiError,
   type DesktopApi,
   type DesktopReport,
+  type DesktopReportStatus,
+  type DesktopTaskSummary,
   type DesktopTask,
   type DesktopTaskPhase,
   type DesktopTaskState,
   type ReportArtifactName,
 } from "./api";
 
-const LATEST_TASK_KEY = "repobrief.latestTaskId";
 const ACTIVE_STATES = new Set<DesktopTaskState>(["validating", "running"]);
 const SERVICE_POLL_INTERVAL_MS = 5_000;
 
@@ -33,6 +35,25 @@ const stateLabels: Record<DesktopTaskState, string> = {
   cancelled: "已取消",
   interrupted: "已中断",
 };
+
+const reportStatusLabels: Record<DesktopReportStatus, string> = {
+  available: "报告可用",
+  not_published: "尚未发布报告",
+  missing: "报告缺失",
+  invalid: "报告校验失败",
+};
+
+type HistoryState =
+  | { status: "loading" | "empty" }
+  | { status: "error"; message: string }
+  | { status: "ready"; tasks: DesktopTaskSummary[] };
+
+interface TaskSelection {
+  id: string;
+  repository: string;
+  generation: number;
+  reportStatus: DesktopReportStatus | null;
+}
 
 const phaseLabels: Record<DesktopTaskPhase, string> = {
   validating: "校验输入与运行条件",
@@ -231,6 +252,12 @@ interface AppProps {
 
 export function App({ api }: AppProps) {
   const [repository, setRepository] = useState("");
+  const [history, setHistory] = useState<HistoryState>({ status: "loading" });
+  const historyRequest = useRef(0);
+  const selectionRef = useRef<TaskSelection | null>(null);
+  const selectionGeneration = useRef(0);
+  const detailRequest = useRef(0);
+  const [selection, setSelection] = useState<TaskSelection | null>(null);
   const [task, setTask] = useState<DesktopTask | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -249,30 +276,74 @@ export function App({ api }: AppProps) {
     }
   }, [api]);
 
+  const isCurrentSelection = useCallback((id: string, generation: number) => {
+    return selectionRef.current?.id === id
+      && selectionRef.current.generation === generation;
+  }, []);
+
+  const refreshHistory = useCallback(async () => {
+    const request = ++historyRequest.current;
+    setHistory({ status: "loading" });
+    try {
+      const result = await api.listTasks();
+      if (request === historyRequest.current) {
+        setHistory(result.tasks.length
+          ? { status: "ready", tasks: result.tasks }
+          : { status: "empty" });
+      }
+    } catch (reason) {
+      if (request === historyRequest.current) {
+        setHistory({ status: "error", message: displayError(reason) });
+      }
+    }
+  }, [api]);
+
   const refreshTask = useCallback(
-    async (taskId: string) => {
+    async (taskId: string, generation: number) => {
+      const request = ++detailRequest.current;
       try {
         const nextTask = await api.getTask(taskId);
+        if (!isCurrentSelection(taskId, generation) || request !== detailRequest.current) return;
         setTask(nextTask);
-        sessionStorage.setItem(LATEST_TASK_KEY, nextTask.id);
         setError(null);
         setServiceStatus("connected");
       } catch (reason) {
+        if (!isCurrentSelection(taskId, generation) || request !== detailRequest.current) return;
         setError(displayError(reason));
+        setReport(null);
         if (serviceUnavailable(reason)) {
           setServiceStatus("unavailable");
         }
       }
     },
-    [api],
+    [api, isCurrentSelection],
   );
 
+  function selectTask(next: DesktopTaskSummary | DesktopTask, knownTask?: DesktopTask) {
+    const nextSelection: TaskSelection = {
+      id: next.id,
+      repository: next.repository,
+      generation: ++selectionGeneration.current,
+      reportStatus: "report_status" in next ? next.report_status : null,
+    };
+    // Invalidate pending requests before React commits the new selection.
+    selectionRef.current = nextSelection;
+    setSelection(nextSelection);
+    setTask(knownTask ?? null);
+    setReport(null);
+    setReportError(null);
+    setError(null);
+    if (!knownTask) void refreshTask(next.id, nextSelection.generation);
+  }
+
   useEffect(() => {
-    const savedTaskId = sessionStorage.getItem(LATEST_TASK_KEY);
-    if (savedTaskId) {
-      void refreshTask(savedTaskId);
-    }
-  }, [refreshTask]);
+    void refreshHistory();
+    return () => { ++historyRequest.current; };
+  }, [refreshHistory]);
+
+  useEffect(() => () => {
+    selectionRef.current = null;
+  }, []);
 
   useEffect(() => {
     void refreshService();
@@ -283,41 +354,48 @@ export function App({ api }: AppProps) {
   }, [refreshService]);
 
   useEffect(() => {
-    if (!task || !ACTIVE_STATES.has(task.state)) {
+    if (!task || !selection || !ACTIVE_STATES.has(task.state)) {
       return undefined;
     }
+    let pending = false;
     const timer = window.setInterval(() => {
-      void refreshTask(task.id);
+      if (pending) return;
+      pending = true;
+      void refreshTask(task.id, selection.generation).finally(() => { pending = false; });
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [refreshTask, task]);
+  }, [refreshTask, task?.id, task?.state, selection]);
 
   useEffect(() => {
-    if (!task?.snapshot_id) {
-      setReport(null);
-      setReportError(null);
+    if (!task?.snapshot_id || !selection) {
+      return undefined;
+    }
+    if (selection.reportStatus === "missing" || selection.reportStatus === "invalid") {
+      setReportError(reportStatusLabels[selection.reportStatus]);
       return undefined;
     }
 
     let cancelled = false;
+    const { id, generation } = selection;
     setReport(null);
     setReportError(null);
     void api
       .getReport(task.id)
       .then((nextReport) => {
-        if (!cancelled) {
+        if (!cancelled && isCurrentSelection(id, generation)) {
           setReport(nextReport);
         }
       })
       .catch((reason: unknown) => {
-        if (!cancelled) {
+        if (!cancelled && isCurrentSelection(id, generation)) {
+          setReport(null);
           setReportError(displayError(reason));
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [api, task?.id, task?.snapshot_id]);
+  }, [api, task?.id, task?.snapshot_id, selection, isCurrentSelection]);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -325,14 +403,17 @@ export function App({ api }: AppProps) {
       return;
     }
 
+    selectionRef.current = null;
+    setSelection(null);
+    setTask(null);
     setSubmitting(true);
     setError(null);
     setReport(null);
     setReportError(null);
     try {
       const nextTask = await api.submitTask(repository);
-      setTask(nextTask);
-      sessionStorage.setItem(LATEST_TASK_KEY, nextTask.id);
+      selectTask(nextTask, nextTask);
+      void refreshHistory();
     } catch (reason) {
       setError(displayError(reason));
       if (serviceUnavailable(reason)) {
@@ -378,7 +459,7 @@ export function App({ api }: AppProps) {
               type="button"
               aria-label="刷新任务状态"
               title="刷新任务状态"
-              onClick={() => void refreshTask(task.id)}
+              onClick={() => selection && void refreshTask(task.id, selection.generation)}
             >
               <RefreshCw size={18} aria-hidden="true" />
             </button>
@@ -409,6 +490,45 @@ export function App({ api }: AppProps) {
           </p>
         ) : null}
       </section>
+
+      <section className="history-section" aria-labelledby="history-title">
+        <h2 id="history-title">近期任务历史</h2>
+        <p className="history-description">最近 50 条任务，可打开详情与可用报告。</p>
+        {history.status === "loading" ? <p aria-live="polite">正在读取任务历史。</p> : null}
+        {history.status === "empty" ? <p>暂无任务历史。</p> : null}
+        {history.status === "error" ? <p className="error-message" role="alert">{history.message}</p> : null}
+        {history.status === "ready" ? (
+          <ul className="history-list">
+            {history.tasks.map((item) => (
+              <li key={item.id}>
+                <button
+                  type="button"
+                  className="history-item"
+                  aria-label={`打开 ${item.repository}`}
+                  aria-pressed={selection?.id === item.id}
+                  onClick={() => selectTask(item)}
+                >
+                  <span className="history-item-heading">
+                    <strong>{item.repository}</strong>
+                    <span className={`state-badge state-${item.state}`}>{stateLabels[item.state]}</span>
+                  </span>
+                  <span>创建：<time dateTime={item.created_at}>{displayTime(item.created_at)}</time></span>
+                  <span>更新：<time dateTime={item.updated_at}>{displayTime(item.updated_at)}</time></span>
+                  <span>{reportStatusLabels[item.report_status]}</span>
+                  {item.error ? <span className="report-asset-error">{item.error}</span> : null}
+                </button>
+              </li>
+            ))}
+          </ul>
+        ) : null}
+      </section>
+
+      {selection && !task ? (
+        <section className="task-section" aria-labelledby="selected-task-title">
+          <h2 id="selected-task-title">{selection.repository}</h2>
+          {!error ? <p aria-live="polite">正在读取任务详情。</p> : null}
+        </section>
+      ) : null}
 
       {task ? (
         <section className="task-section" aria-labelledby="task-title">
