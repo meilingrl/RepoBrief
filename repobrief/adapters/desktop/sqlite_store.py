@@ -106,6 +106,18 @@ class SqliteTaskStore:
             ).fetchall()
         return [self._task_from_row(row) for row in rows]
 
+    def list_recent_tasks(self, limit: int) -> list[TaskRecord]:
+        """Return at most 50 recent tasks without loading older rows."""
+
+        if type(limit) is not int or not 1 <= limit <= 50:
+            raise ValueError("recent task limit must be an integer from 1 to 50")
+        with self._connection_lock:
+            rows = self._connection.execute(
+                "SELECT * FROM tasks ORDER BY updated_at DESC, id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [self._task_from_row(row) for row in rows]
+
     def update_task(self, task: TaskRecord) -> TaskRecord:
         """Persist an allowed task state transition in an immediate transaction."""
 

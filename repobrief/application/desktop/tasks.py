@@ -186,6 +186,11 @@ class TaskService:
             task = self.store.get_task(task_id)
             return None if task is None else self._with_preflight(task)
 
+    def list_recent(self, limit: int) -> list[TaskRecord]:
+        """Return recently persisted tasks without starting workers."""
+
+        return self.store.list_recent_tasks(limit)
+
     def list_events(
         self,
         task_id: str,
