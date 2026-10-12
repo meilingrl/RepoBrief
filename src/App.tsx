@@ -310,7 +310,6 @@ export function App({ api }: AppProps) {
       } catch (reason) {
         if (!isCurrentSelection(taskId, generation) || request !== detailRequest.current) return;
         setError(displayError(reason));
-        setReport(null);
         if (serviceUnavailable(reason)) {
           setServiceStatus("unavailable");
         }
@@ -504,7 +503,6 @@ export function App({ api }: AppProps) {
                 <button
                   type="button"
                   className="history-item"
-                  aria-label={`打开 ${item.repository}`}
                   aria-pressed={selection?.id === item.id}
                   onClick={() => selectTask(item)}
                 >

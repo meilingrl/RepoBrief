@@ -74,13 +74,13 @@ describe("App", () => {
     const api = historyApi();
     render(<App api={api} />);
 
-    await userEvent.click(await screen.findByRole("button", { name: "打开 owner/repo" }));
+    await userEvent.click(await screen.findByRole("button", { name: /^owner\/repo/ }));
 
     expect(await screen.findByText("旧报告正文")).toBeTruthy();
     expect(api.listTasks).toHaveBeenCalled();
     expect(api.getTask).toHaveBeenCalledWith(completedTask.id);
     expect(api.getReport).toHaveBeenCalledWith(completedTask.id);
-    expect(screen.getByRole("button", { name: "打开 owner/second" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /^owner\/second/ })).toBeTruthy();
   });
 
   it("shows the sidecar's input failure without inventing a task state", async () => {
@@ -296,7 +296,7 @@ function deferred<T>() {
 }
 
 async function openHistory(repository: string) {
-  await userEvent.click(await screen.findByRole("button", { name: `打开 ${repository}` }));
+  await userEvent.click(await screen.findByRole("button", { name: (name) => name.startsWith(repository) }));
 }
 
 function expectSecondReport() {
@@ -361,6 +361,49 @@ describe("persistent history", () => {
     expect(api.getReport).not.toHaveBeenCalledWith(secondTask.id);
   });
 
+  it("keeps the verified report through a failed detail refresh and successful retry", async () => {
+    const api = historyApi();
+    render(<App api={api} />);
+    await openHistory(completedTask.repository);
+    await screen.findByText("旧报告正文");
+    expect(api.getReport).toHaveBeenCalledTimes(1);
+
+    api.getTask.mockRejectedValueOnce(new ApiError(500, "详情暂时不可用"));
+    await userEvent.click(screen.getByRole("button", { name: "刷新任务状态" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("详情暂时不可用");
+    expect(api.getReport).toHaveBeenCalledTimes(1);
+
+    await userEvent.click(screen.getByRole("button", { name: "刷新任务状态" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(api.getTask).toHaveBeenCalledTimes(3);
+    expect(api.getReport).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("旧报告正文")).toBeTruthy();
+    expect(screen.queryByText("正在读取已验证报告。")).toBeNull();
+  });
+
+  it("distinguishes repeated repositories by accessible dates, task and report states, and failure reason", async () => {
+    const api = historyApi();
+    const interrupted: DesktopTask = {
+      ...secondTask,
+      repository: completedTask.repository,
+      state: "interrupted",
+      created_at: "2025-08-01T08:00:00Z",
+      updated_at: "2025-08-02T08:00:00Z",
+      snapshot_id: null,
+      error: "分析进程意外退出",
+    };
+    api.listTasks.mockResolvedValue({ tasks: [summary(completedTask), summary(interrupted, "not_published")] });
+    render(<App api={api} />);
+
+    const completed = await screen.findByRole("button", {
+      name: /owner\/repo\s*分析完成\s*创建：.*2026.*更新：.*2026.*报告可用/,
+    });
+    const stopped = screen.getByRole("button", {
+      name: /owner\/repo\s*已中断\s*创建：.*2025.*更新：.*2025.*尚未发布报告\s*分析进程意外退出/,
+    });
+    expect(completed).not.toBe(stopped);
+  });
+
   it("ignores A details that arrive after B details", async () => {
     const api = historyApi();
     const first = deferred<DesktopTask>();
@@ -383,11 +426,11 @@ describe("persistent history", () => {
     api.getTask.mockResolvedValueOnce(active).mockReturnValueOnce(poll.promise).mockResolvedValue(secondTask);
     render(<App api={api} />);
     await act(async () => {});
-    fireEvent.click(screen.getByRole("button", { name: "打开 owner/repo" }));
+    fireEvent.click(screen.getByRole("button", { name: /^owner\/repo/ }));
     await act(async () => {});
     await act(async () => vi.advanceTimersByTime(1000));
     expect(api.getTask).toHaveBeenCalledTimes(2);
-    fireEvent.click(screen.getByRole("button", { name: "打开 owner/second" }));
+    fireEvent.click(screen.getByRole("button", { name: /^owner\/second/ }));
     await act(async () => {});
     await act(async () => poll.resolve(completedTask));
     expectSecondReport();
