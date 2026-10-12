@@ -350,11 +350,49 @@ PYFAULT
 
 - [ ] **Step 6: 清理与记录。** 正常退出并确认该实例 Tauri、sidecar、worker、Vite 无残留。清理前再次核对 `observed_app_data_dir` 的实际规范化路径严格等于 `$HOME/Library/Application Support/$acceptance_id`，且与 `com.repobrief.internal` 的目录不同；只删除本次测试标识对应的数据目录和本次 `/tmp` 临时 config 目录。若路径不完全相等则保留数据并报告，禁止扩大删除范围。在 `docs/acceptance.md` 记录每种操作、实际终态、目录隔离证据、环境、构建 SHA、明显性能异常及限制；产品负责人签收前，`docs/next-iteration.md` 仍标“尚未签收”，清单保持未勾选，签收后才更新事实入口。
 
+  已发布快照的目录不含 owner write；直接递归删除可能中途失败，且先删除的数据库会使路径守卫无法再次成立。因此删除前，在同一成功分支内预检两根及其全部后代均非符号链接、实际路径仍在本次两个根内，再仅给这些测试目录恢复 owner rwx。所有检查先于首次 chmod；文件内容及生产封存策略不变。任一检查失败即停止，保留数据。
+
 ```bash
 if require_acceptance_paths \
     && [ "$actual_app_data_dir" = "$expected_app_data_dir" ] \
     && [ "$actual_acceptance_dir" = "$created_acceptance_dir" ]; then
-  /bin/rm -rf -- "$actual_app_data_dir" "$actual_acceptance_dir"
+  python - "$actual_app_data_dir" "$actual_acceptance_dir" "$acceptance_id" "$created_acceptance_dir" <<'PYCLEAN' || exit 1
+import re, stat, sys
+from pathlib import Path
+
+app_data, scratch = (Path(value) for value in sys.argv[1:3])
+identifier = sys.argv[3]
+created_scratch = Path(sys.argv[4])
+data_base = (Path.home() / "Library/Application Support").resolve(strict=True)
+if not re.fullmatch(r"com\.repobrief\.desktop\.acceptance\.r\d{14}", identifier):
+    raise SystemExit("invalid acceptance identifier")
+if app_data.is_symlink() or scratch.is_symlink() or created_scratch.is_symlink():
+    raise SystemExit("cleanup root is a symlink")
+if app_data.resolve(strict=True) != data_base / identifier:
+    raise SystemExit("cleanup app data mismatch")
+if scratch.resolve(strict=True) != created_scratch.resolve(strict=True):
+    raise SystemExit("cleanup scratch mismatch")
+if scratch.resolve(strict=True).parent != Path("/tmp").resolve(strict=True) or not scratch.name.startswith("repobrief-history."):
+    raise SystemExit("cleanup scratch is not this run's mktemp")
+directories = []
+for root in (app_data, scratch):
+    actual_root = root.resolve(strict=True)
+    for candidate in (root, *root.rglob("*")):
+        if candidate.is_symlink():
+            raise SystemExit("cleanup tree contains a symlink")
+        if not candidate.resolve(strict=True).is_relative_to(actual_root):
+            raise SystemExit("cleanup candidate escapes its root")
+        if candidate.is_dir():
+            directories.append(candidate)
+for directory in directories:
+    directory.chmod(stat.S_IMODE(directory.stat().st_mode) | stat.S_IRWXU)
+print("prepared isolated cleanup directories:", len(directories))
+PYCLEAN
+  /bin/rm -rf -- "$actual_app_data_dir" "$actual_acceptance_dir" || exit 1
+  if [ -e "$actual_app_data_dir" ] || [ -L "$actual_app_data_dir" ] \
+      || [ -e "$actual_acceptance_dir" ] || [ -L "$actual_acceptance_dir" ]; then
+    exit 1
+  fi
 else
   exit 1
 fi
