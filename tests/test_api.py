@@ -110,16 +110,25 @@ def test_api_rejects_untrusted_origins_and_missing_sessions(tmp_path: Path) -> N
 
     assert missing_session.status_code == 401
     assert wrong_origin.status_code == 403
-    assert client.get(
-        "/api/v1/tasks", headers={"Origin": "http://tauri.localhost"}
-    ).status_code == 401
-    assert client.get(
-        "/api/v1/tasks",
-        headers={**desktop_headers(), "Origin": "https://untrusted.example"},
-    ).status_code == 403
-    assert client.get(
-        "/api/v1/tasks", headers={**desktop_headers(), "Host": "external.example"}
-    ).status_code == 400
+    assert (
+        client.get(
+            "/api/v1/tasks", headers={"Origin": "http://tauri.localhost"}
+        ).status_code
+        == 401
+    )
+    assert (
+        client.get(
+            "/api/v1/tasks",
+            headers={**desktop_headers(), "Origin": "https://untrusted.example"},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.get(
+            "/api/v1/tasks", headers={**desktop_headers(), "Host": "external.example"}
+        ).status_code
+        == 400
+    )
 
 
 def test_api_lists_empty_history(tmp_path: Path) -> None:
@@ -213,7 +222,9 @@ def test_api_reports_available_missing_invalid_and_unpublished_history(
     allow_owner_write(source)
     source.rename(tmp_path / "moved-snapshot")
     invalid_task, invalid_id = published[3]
-    report = workspace.snapshot_paths(invalid_id).root / "output/snapshot/run-1/report.md"
+    report = (
+        workspace.snapshot_paths(invalid_id).root / "output/snapshot/run-1/report.md"
+    )
     report.chmod(0o600)
     report.write_text("tampered", encoding="utf-8")
 
@@ -233,15 +244,25 @@ def test_api_reports_available_missing_invalid_and_unpublished_history(
     )
     assert unpublished_summary["state"] == "failed"
     assert unpublished_summary["error"] == "redacted failure"
-    assert client.get(
-        f"/api/v1/tasks/{index_missing_task.id}/report", headers=desktop_headers()
-    ).status_code == 404
-    assert client.get(
-        f"/api/v1/tasks/{directory_missing_task.id}/report", headers=desktop_headers()
-    ).status_code == 409
-    assert client.get(
-        f"/api/v1/tasks/{invalid_task.id}/report", headers=desktop_headers()
-    ).status_code == 409
+    assert (
+        client.get(
+            f"/api/v1/tasks/{index_missing_task.id}/report", headers=desktop_headers()
+        ).status_code
+        == 404
+    )
+    assert (
+        client.get(
+            f"/api/v1/tasks/{directory_missing_task.id}/report",
+            headers=desktop_headers(),
+        ).status_code
+        == 409
+    )
+    assert (
+        client.get(
+            f"/api/v1/tasks/{invalid_task.id}/report", headers=desktop_headers()
+        ).status_code
+        == 409
+    )
 
 
 def test_api_marks_unreadable_verified_report_invalid(tmp_path: Path) -> None:

@@ -43,7 +43,9 @@
 - [ ] **Step 1: 先写失败测试。** 在 `tests/test_desktop_sqlite.py` 用 `task(state="completed")` 建 52 条持久化任务，并用 `dataclasses.replace` 设置各自 `updated_at`（三条同时间，比较 ID 降序）；不能用默认 `running` 批量插入，因为 `one_active_task` 只允许一条活动任务。断言 `store.list_recent_tasks(50)` 恰好 50 条、顺序与 SQL 排序一致；参数化断言 `0, -1, 51, True` 被拒绝。`tests/test_desktop_tasks.py` 直接用实际辅助函数 `service, store, worker, _ = make_service(tmp_path)`，插入终态记录，断言 `service.list_recent(50)` 返回它们且 `worker.callbacks == {}`。
 
 ```python
-all_rows = sorted(store.list_tasks(), key=lambda row: (row.updated_at, row.id), reverse=True)
+all_rows = sorted(
+    store.list_tasks(), key=lambda row: (row.updated_at, row.id), reverse=True
+)
 recent = store.list_recent_tasks(50)
 assert len(recent) == 50
 assert [(row.updated_at, row.id) for row in recent] == sorted(
@@ -69,7 +71,13 @@ assert [row.id for row in recent] == [row.id for row in all_rows[:50]]
 body = client.get("/api/v1/tasks", headers=desktop_headers()).json()
 assert len(body["tasks"]) <= 50
 assert set(body["tasks"][0]) == {
-    "id", "repository", "state", "created_at", "updated_at", "error", "report_status"
+    "id",
+    "repository",
+    "state",
+    "created_at",
+    "updated_at",
+    "error",
+    "report_status",
 }
 assert "events" not in body["tasks"][0]
 ```
