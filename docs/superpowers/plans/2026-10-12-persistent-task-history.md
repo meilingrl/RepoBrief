@@ -1,5 +1,7 @@
 # Persistent Task History Implementation Plan
 
+> **文档属性：实施前冻结记录。** 本计划保留开工时的拆解与检查项，不作为完成台账；当前权威状态见[下一迭代](../../next-iteration.md#已签收增量近期持久化任务历史)，验收事实见[验收记录](../../acceptance.md#7-近期持久化任务历史技术验收2026-10-12)。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 完全退出并重启内部 Tauri 应用后，从后端发现最近 50 条持久化任务并重新打开通过校验的报告。
