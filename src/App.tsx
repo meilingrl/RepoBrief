@@ -51,6 +51,7 @@ type HistoryState =
 interface TaskSelection {
   id: string;
   repository: string;
+  state: DesktopTaskState;
   generation: number;
   reportStatus: DesktopReportStatus | null;
 }
@@ -257,6 +258,8 @@ export function App({ api }: AppProps) {
   const selectionRef = useRef<TaskSelection | null>(null);
   const selectionGeneration = useRef(0);
   const detailRequest = useRef(0);
+  const taskRef = useRef<DesktopTask | null>(null);
+  const terminalHistoryRefresh = useRef<string | null>(null);
   const [selection, setSelection] = useState<TaskSelection | null>(null);
   const [task, setTask] = useState<DesktopTask | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -304,9 +307,22 @@ export function App({ api }: AppProps) {
       try {
         const nextTask = await api.getTask(taskId);
         if (!isCurrentSelection(taskId, generation) || request !== detailRequest.current) return;
+        const previousState = taskRef.current?.id === taskId
+          ? taskRef.current.state
+          : selectionRef.current?.state;
+        const terminalRefreshKey = `${taskId}:${generation}`;
+        const firstTerminalTransition = previousState !== undefined
+          && ACTIVE_STATES.has(previousState)
+          && !ACTIVE_STATES.has(nextTask.state)
+          && terminalHistoryRefresh.current !== terminalRefreshKey;
+        taskRef.current = nextTask;
         setTask(nextTask);
         setError(null);
         setServiceStatus("connected");
+        if (firstTerminalTransition) {
+          terminalHistoryRefresh.current = terminalRefreshKey;
+          void refreshHistory();
+        }
       } catch (reason) {
         if (!isCurrentSelection(taskId, generation) || request !== detailRequest.current) return;
         setError(displayError(reason));
@@ -315,19 +331,21 @@ export function App({ api }: AppProps) {
         }
       }
     },
-    [api, isCurrentSelection],
+    [api, isCurrentSelection, refreshHistory],
   );
 
   function selectTask(next: DesktopTaskSummary | DesktopTask, knownTask?: DesktopTask) {
     const nextSelection: TaskSelection = {
       id: next.id,
       repository: next.repository,
+      state: next.state,
       generation: ++selectionGeneration.current,
       reportStatus: "report_status" in next ? next.report_status : null,
     };
     // Invalidate pending requests before React commits the new selection.
     selectionRef.current = nextSelection;
     setSelection(nextSelection);
+    taskRef.current = knownTask ?? null;
     setTask(knownTask ?? null);
     setReport(null);
     setReportError(null);
@@ -403,6 +421,7 @@ export function App({ api }: AppProps) {
     }
 
     selectionRef.current = null;
+    taskRef.current = null;
     setSelection(null);
     setTask(null);
     setSubmitting(true);

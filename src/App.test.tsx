@@ -436,6 +436,53 @@ describe("persistent history", () => {
     expectSecondReport();
   });
 
+  it("refreshes history once when the selected task first reaches a terminal state", async () => {
+    vi.useFakeTimers();
+    const api = historyApi();
+    const active = {
+      ...completedTask,
+      state: "running" as const,
+      updated_at: "2026-09-20T08:01:00Z",
+      snapshot_id: null,
+    };
+    const finished = {
+      ...completedTask,
+      updated_at: "2026-09-20T08:03:00Z",
+    };
+    api.listTasks
+      .mockResolvedValueOnce({
+        tasks: [summary(active, "not_published"), summary(secondTask)],
+      })
+      .mockResolvedValue({
+        tasks: [summary(secondTask), summary(finished)],
+      });
+    api.getTask.mockResolvedValueOnce(active).mockResolvedValue(finished);
+
+    render(<App api={api} />);
+    await act(async () => {});
+    fireEvent.click(screen.getByRole("button", { name: /^owner\/repo/ }));
+    await act(async () => {});
+    await act(async () => vi.advanceTimersByTime(1000));
+    await act(async () => {});
+
+    expect(api.listTasks).toHaveBeenCalledTimes(2);
+    const historySection = screen
+      .getByRole("heading", { name: "近期任务历史" })
+      .closest("section");
+    expect(historySection).not.toBeNull();
+    const historyRows = Array.from(
+      historySection!.querySelectorAll<HTMLButtonElement>("button.history-item"),
+    );
+    expect(historyRows[0].textContent).toContain("owner/second");
+    expect(screen.getByRole("button", {
+      name: /^owner\/repo\s*分析完成.*报告可用/,
+    })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "刷新任务状态" }));
+    await act(async () => {});
+    expect(api.listTasks).toHaveBeenCalledTimes(2);
+  });
+
   it("ignores A report that arrives after B report", async () => {
     const api = historyApi();
     const first = deferred<DesktopReport>();
