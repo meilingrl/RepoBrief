@@ -116,7 +116,9 @@ python analyze.py --selection data/raw/latest.json
 
 ## 7. 近期持久化任务历史技术验收（2026-10-12）
 
-状态：实现与本机技术验收完成；**产品尚未签收**，待产品负责人在独立审查后确认。
+状态：实现完成；2026-10-13 已补留独立审查要求的原始 AX、原生导出文件和恢复归因证据，
+**待独立复审，产品尚未签收**。本轮另有冷缓存启动和保存面板禁用的限制，见下文；
+不能据此声称干净环境首次启动或同一会话连续保存无异常。
 本记录只覆盖需求第 9.5 节的 Apple Silicon macOS 内部开发版，不包含安装、签名、
 公证、分发环境或其他平台，也没有推送或远程 CI 证据。
 
@@ -181,7 +183,11 @@ bundle target，再用 `npm run tauri -- build --debug --config <临时配置>` 
 - 真实故障快照的界面检查完成后，关闭应用，用现有 API adapter/TestClient 对同一隔离
   数据复核：missing/invalid 报告均 409，正常报告 200，未发布报告 409；无会话 401、
   不允许 origin 403、不允许 Host 400、任意路径和未知产物 422，两个固定 JSON 产物 200。
-  这是实际验收数据上的进程内 API 检查，不是 WebView 发出的实时 HTTP 请求。
+  这是实际验收数据上的“in-process API verification with runtime startup/shutdown”，
+  验证器在 GET 前调用 `runtime.start()`，结束时调用 `runtime.close()`；不是 WebView
+  发出的实时 HTTP 请求。`final-api.json` 只能证明最终 API 响应，不能独立证明由哪次
+  启动执行恢复。后续运行此验证器前必须先保存只读 SQLite 状态；若仍有活动任务则拒绝
+  启动 runtime，并保留前后状态，避免验证器改变待证明的恢复结果。
   索引缺失 404 另由既有 API 自动化测试覆盖。
 - `git diff --check` 与暂存差异检查通过；未修改生产代码或生命周期行为。
 
@@ -200,3 +206,41 @@ Web Inspector 可见既有 CSP 对 `ipc://localhost/desktop_session` 的拒绝�
 postMessage 的提示，实际会话、报告和原生保存均工作；本次没有放宽 CSP。
 CUA 的坐标滚动/控制台输入及个别截图请求不稳定，使用可访问元素、Storage 面板和实际
 截图完成可见操作核对。正式签收、独立审查和远程 CI 不由本次本机记录代替。
+
+### 2026-10-13 原生证据补留
+
+独立审查指出上次原生 UI 观察缺少留存来源，且 API 验证器能执行恢复。这次只重复缺失的
+原生场景，没有重跑 381/26/5 全量门禁，也没有修改生产功能。构建源码 HEAD 为
+`8d3a75afaaacf1c34c74a4d28804f8def83d87a3`，测试 identifier 为
+`com.repobrief.desktop.acceptance.r20261013144358`；使用新的 mktemp 根、独立 MPL 缓存和
+唯一临时 debug `.app`。实际 workspace 位于该测试 identifier 下，完整路径/PID 守卫
+通过后才创建任务和注入故障。前一次锁屏中止的测试根和进程已先复查清理完毕。
+
+本地 ignored 证据目录为 `.superpowers/sdd/2026-10-12-persistent-task-history/task-4-native-evidence/`，
+`scenario-index.md` 按时间、任务、快照、PID/PGID 映射原始记录；15 份 AX 返回同时保留
+JSON 原文与未改写的文本副本。它们是本地复审材料，未作为远程 CI 或公开发布的附件。
+
+| 场景 | 补留证据与结果 |
+|---|---|
+| 空工作区、退出与发现 | `01` 为连接成功及“暂无任务历史”；`03` 记录旧进程消失；`04` 在新进程中未输入任务 ID 即发现历史。首任务为 `f6042cbb…`，快照 `d170490a…`。 |
+| 报告及两张图 | `05` 完整 AX 含“已校验”、快照 ID、报告正文和两张图表 image 元素；重开后另外两个新任务完成。 |
+| 原生 JSON 保存 | `25` 与 `27` 为实际点击 Save 前的 enabled 原生 sheet；`28` 记录两个已保存文件与快照逐字节相等。`exports/` 和 `snapshot-reference/` 保留两份 JSON 供复算，未含 Token 或绝对路径。 |
+| owner 消失 | `10–12` 记录任务 `0d8719d5…` 从 running 变 cancelled；仅终止 owner 45604，sidecar 45608 正常收尾，重启前进程清空；原始 AX 显示“已取消／尚未发布”。 |
+| 无终态硬崩溃 | `13–17` 记录任务 `03f896a1…`：严格守卫后终止 PGID 55805，重启前只读 SQLite 仍为 running。仅实际 Tauri 57239 启动 sidecar 57252 后，于 07:00:15Z 保存只读 SQLite 的 interrupted 结果，再保存 UI AX；此前和本轮其余时间均未运行 TestClient 或额外验证器 runtime。后续进程表只有 sidecar，没有 worker 续跑。 |
+| missing/invalid 清除旧正文 | `21–24` 分别保留先打开可用报告、再选择坏快照的 AX。`e874f9e2…` 显示“报告缺失”，`97106898…` 显示“报告校验失败”；两者完整 AX 均无此前报告正文和图表。 |
+| 清理 | `29–32` 记录正常退出、进程清空、bundle/MPL 根核验、81 个受控目录恢复 owner rwx，以及测试 app-data、scratch、bundle、MPL 和临时 `.venv` 链接全部不存在。仅 ignored 证据副本保留。 |
+
+本轮保存的 `metrics.json` 为 5804 字节，SHA-256
+`6748188bbfdcfe9f21e4d9f7c3488287eaf5538c06d2a10521a139dfe37eac58`；
+`analysis-metadata.json` 为 6333 字节，SHA-256
+`d9761943950fa3d22118b14210cb056412bdb524d37a898c99f9237c53411a97`。
+
+两项限制仍保留供复审和产品决策：
+
+- 首次使用全新 MPL 缓存时，原生 AX 显示 sidecar 就绪超时。随后仅导入 sidecar 模块的
+  诊断输出 Matplotlib 正在构建字体缓存，耗时 10.51 秒，超过现有 8 秒等待。主控批准
+  在确认唯一应用已退出、工作区仍为空后复用该缓存重试一次，启动成功。没有放宽超时，
+  没有手工启动 runtime；本证据只覆盖已准备开发环境中的历史闭环。
+- 部分原生 Save sheet 的 Save/New Folder 持续禁用，取消重开仍可出现。正常退出并重启
+  后，metrics 与 metadata 分别成功保存；失败 sheet 和成功 sheet 均有 AX。原因尚未定位，
+  因此不把最终文件存在解释为同一会话连续保存无异常，也不以直接文件写入替代原生保存。
