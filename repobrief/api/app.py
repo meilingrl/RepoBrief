@@ -171,6 +171,38 @@ def create_api_app(
             raise HTTPException(status_code=503, detail=str(error)) from error
         return _task_payload(task, task_service)
 
+    @app.get("/api/v1/tasks")
+    def list_tasks() -> dict[str, list[dict[str, object]]]:
+        summaries: list[dict[str, object]] = []
+        for task in task_service.list_recent(50):
+            report_status = "not_published"
+            if task.snapshot_id is not None:
+                try:
+                    inspection = snapshot_service.verify(task.snapshot_id)
+                    if inspection.status == "missing":
+                        report_status = "missing"
+                    elif inspection.status != "verified":
+                        report_status = "invalid"
+                    else:
+                        snapshot_service.report(task.snapshot_id)
+                        report_status = "available"
+                except SnapshotNotFoundError:
+                    report_status = "missing"
+                except SnapshotIntegrityError:
+                    report_status = "invalid"
+            summaries.append(
+                {
+                    "id": task.id,
+                    "repository": task.request.repository,
+                    "state": task.state,
+                    "created_at": _format_time(task.created_at),
+                    "updated_at": _format_time(task.updated_at),
+                    "error": task.error,
+                    "report_status": report_status,
+                }
+            )
+        return {"tasks": summaries}
+
     @app.get("/api/v1/tasks/{task_id}")
     def read_task(task_id: str) -> dict[str, object]:
         try:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import replace
 from datetime import datetime, timezone
 from inspect import signature
 from multiprocessing import Event, get_context
@@ -747,6 +748,21 @@ def make_service(
         now=lambda: datetime(2026, 9, 8, tzinfo=timezone.utc),
     )
     return service, store, worker, workspace
+
+
+def test_list_recent_returns_persisted_tasks_without_starting_worker(
+    tmp_path: Path,
+) -> None:
+    service, store, worker, _ = make_service(tmp_path)
+    records = [replace(task(), state="completed") for _ in range(2)]
+    for record in records:
+        store.create_task(record)
+
+    recent = service.list_recent(50)
+
+    assert {record.id for record in recent} == {record.id for record in records}
+    assert len(recent) == 2
+    assert worker.callbacks == {}
 
 
 def test_task_service_rejects_second_active_task_and_records_preflight(

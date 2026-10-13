@@ -154,6 +154,32 @@ def test_schema_migration_records_version_one_and_survives_reopen(tmp_path):
     assert SqliteTaskStore(database).list_tasks() == []
 
 
+def test_recent_tasks_are_bounded_and_ordered_by_update_then_id(tmp_path):
+    store = SqliteTaskStore(tmp_path / "index.sqlite3")
+    for index in range(52):
+        updated_at = NOW + timedelta(minutes=min(49, index))
+        store.create_task(replace(task(state="completed"), updated_at=updated_at))
+
+    all_rows = sorted(
+        store.list_tasks(), key=lambda row: (row.updated_at, row.id), reverse=True
+    )
+    recent = store.list_recent_tasks(50)
+
+    assert len(recent) == 50
+    assert [(row.updated_at, row.id) for row in recent] == sorted(
+        [(row.updated_at, row.id) for row in recent], reverse=True
+    )
+    assert [row.id for row in recent] == [row.id for row in all_rows[:50]]
+
+
+@pytest.mark.parametrize("limit", [0, -1, 51, True])
+def test_recent_tasks_reject_invalid_limits(tmp_path, limit):
+    store = SqliteTaskStore(tmp_path / "index.sqlite3")
+
+    with pytest.raises(ValueError):
+        store.list_recent_tasks(limit)
+
+
 def test_events_are_capped_at_two_hundred_in_durable_cursor_order(tmp_path):
     store = SqliteTaskStore(tmp_path / "index.sqlite3")
     record = task()
