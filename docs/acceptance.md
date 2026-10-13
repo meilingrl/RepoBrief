@@ -1,7 +1,8 @@
 # RepoBrief 验收记录
 
 > 第 1–6 节保留 `v0.1` CLI MVP 的历史验收；第 7 节记录 2026-10-12 近期持久化任务
-> 历史的本机技术验收；2026-10-13 已关闭 I2 原生保存技术阻塞，产品签收仍需由产品负责人明确完成。
+> 历史的本机技术验收；2026-10-13 已通过普通坐标鼠标连续保存场景，但旧 AXPress 禁用的
+> 根因仍未确定，产品签收仍需由产品负责人明确完成。
 > 本文不证明对外预览已就绪。当前状态见
 > [当前状态与下一迭代](next-iteration.md)。
 
@@ -118,8 +119,9 @@ python analyze.py --selection data/raw/latest.json
 ## 7. 近期持久化任务历史技术验收（2026-10-12）
 
 状态：实现完成；2026-10-13 补留的原始 AX、原生导出文件和恢复归因证据已通过 I1/M1
-复审；后续分层对照及真实 RepoBrief 坐标鼠标复核已关闭 I2。**本机技术验收已收口，产品尚未
-明确签收**。本轮另有冷缓存启动限制，见下文；不能据此声称干净环境首次启动无异常。
+复审；后续真实 RepoBrief 坐标鼠标复核满足本机普通指针连续保存场景。**旧 AXPress 禁用的
+根因仍未确定，产品尚未明确签收**。本轮另有冷缓存启动限制，见下文；不能据此声称干净
+环境首次启动无异常。
 本记录只覆盖需求第 9.5 节的 Apple Silicon macOS 内部开发版，不包含安装、签名、
 公证、分发环境或其他平台，也没有推送或远程 CI 证据。
 
@@ -243,9 +245,10 @@ JSON 原文与未改写的文本副本。它们是本地复审材料，未作为
   在确认唯一应用已退出、工作区仍为空后复用该缓存重试一次，启动成功。没有放宽超时，
   没有手工启动 runtime；本证据只覆盖已准备开发环境中的历史闭环。
 - 此次补留运行中，部分原生 Save sheet 的 Save/New Folder 持续禁用；当时只能在重启后的
-  不同实例分别保存 metrics 与 metadata。后续 I2 分层调查已用同一真实 RepoBrief 实例的
-  坐标鼠标路径连续保存两份文件，故将旧现象归为间歇性 AX 自动化激活限制，不再作为产品
-  保存缺陷或技术验收阻塞。旧失败 sheet 和成功 sheet 仍作为历史证据保留。
+  不同实例分别保存 metrics 与 metadata。后续新的隔离 RepoBrief 运行已用普通坐标鼠标在
+  同一进程、未观察到重启的情况下连续保存两份文件，满足本机普通指针交互场景；一次成功
+  运行不能解释旧 AXPress 禁用，也不能排除产品、rfd/Tauri 或 macOS 原生层的间歇性问题。
+  旧失败 sheet 和成功 sheet 仍作为历史证据保留。
 
 ### 2026-10-13 原生保存首次定向调查（历史阻塞）
 
@@ -274,39 +277,45 @@ JSON 原文与未改写的文本副本。它们是本地复审材料，未作为
 现有源代码表明应用把固定文件名交给 dialog/rfd 的原生面板，再等待用户选择；这些观察
 在本次运行结束时仍不足以区分产品／rfd 生命周期、macOS 面板状态与 CUA 交互，因此未改
 生产代码，也未重跑全量门禁。**本次运行没有通过无需重启的受控连续保存，是后续 I2 分层
-调查的历史输入；其未解决结论已由下一节的坐标鼠标复核取代。**
+调查的历史输入；下一节补充普通坐标路径的成功场景，但不追溯解释本次 disabled 的根因。**
 
 最后一次 CUA 取消动作遇到 native pipe closed，尚未执行 Cmd-Q。完整路径与进程守卫
 通过后仅向 owner 99296 发送一次 SIGTERM，sidecar 自行退出；未继续重试界面。仅对
 本轮限定根执行清理，恢复 31 个受控目录的 owner rwx。最终 app-data、scratch、bundle、
 MPL 缓存和精确 `.venv` 链接均不存在，旧 PID/PGID 无残留；证据副本保留供复审。
 
-### 2026-10-13 原生保存根因分层与坐标复核（I2 已关闭）
+### 2026-10-13 原生保存坐标复核与证据边界（I2 根因未定）
 
-在源码 `780dfbe948cc4b6a8f857a0644a72d715a8f3aec` 上完成逐层对照。纯 AppKit、模拟 rfd
-shielding window level、仓库锁定版本的 Tauri 2.11.6／dialog 2.7.3／rfd 0.16.0，以及完整
-`fetch → arrayBuffer → invoke → spawn_blocking → blocking_save_file` 最小链路，均在同一实例
-连续打开启用的 metrics 与 metadata 保存面板。默认文件名、扩展、rfd 窗口级别、阻塞调用和
-前端产物读取序列都没有稳定复现禁用状态。
+在源码 `780dfbe948cc4b6a8f857a0644a72d715a8f3aec` 上做了四组对照，但留存强度不同：纯 AppKit
+和模拟 rfd shielding window level 只保留源码，运行观察只存在于本任务 CUA 工具 transcript；
+非 fetch 的锁定 Tauri/rfd 对照没有独立源码、AX、事件或构建日志；完整
+`fetch → arrayBuffer → invoke → spawn_blocking → blocking_save_file` 对照保留源码、Rust
+事件日志和两个输出文件，但没有面板 AX／截图、临时 `Cargo.lock` 或构建日志。这些对照提供
+诊断线索，不能由本地证据目录独立排除默认文件名、rfd/Tauri 或原生面板层。
 
 最后使用新的 identifier `com.repobrief.desktop.acceptance.r20261013184916` 和独立工作区启动
-真实 RepoBrief；同一 Tauri PID 43390／sidecar PID 43409 创建 `pallets/markupsafe` 任务
-`f2ff42a0…`，快照为 `cd2f4de4…`。只用坐标鼠标依次点击报告中的两个 JSON 链接和原生 Save：
+真实 RepoBrief；保留时间线记录同一 Tauri PID 43390／sidecar PID 43409，操作期间没有观察到
+应用重启。该进程创建 `pallets/markupsafe` 任务 `f2ff42a0…`，快照为 `cd2f4de4…`。只用
+普通坐标鼠标依次点击报告中的两个 JSON 链接和原生 Save：
 
-| 同实例连续保存 | 原生面板与文件结果 |
+| 同进程坐标连续保存 | 原生面板与文件结果 |
 |---|---|
 | `metrics.json` | 默认文件名，目标 `coordinate-exports`，Save enabled；5804 字节，SHA-256 `1fdd0658ebbebc0542312d92886ff4fea9811a0faf05372190176b34eb80ecc3`，与快照逐字节一致。 |
-| `analysis-metadata.json` | 紧接上一项、未重启应用；同一目标目录、默认文件名、Save enabled；6333 字节，SHA-256 `31f634dfb56b4d0fc56727b3b6079801bc9096667d8ec484ca084dd40e3e108f`，与快照逐字节一致。 |
+| `analysis-metadata.json` | 紧接上一项；时间线记录同一 PID 且未观察到重启；同一目标目录、默认文件名、Save enabled；6333 字节，SHA-256 `31f634dfb56b4d0fc56727b3b6079801bc9096667d8ec484ca084dd40e3e108f`，与快照逐字节一致。 |
 
 本地 ignored 证据入口为
-`.superpowers/sdd/2026-10-12-persistent-task-history/task-4-save-diagnosis-20261013184916/diagnosis-report.md`，
-其中保留两个面板 AX、连续点击时间、实际输出与快照引用、字节比较、最小对照源码与事件日志。
-应用正常退出后，唯一 app-data、scratch、debug bundle、MPL 根、临时 `.venv` 链接和对照临时根
-均通过强守卫清理；相关进程不存在。
+`.superpowers/sdd/2026-10-12-persistent-task-history/task-4-save-diagnosis-20261013184916/evidence-index.md`，
+其中逐项标出原始文件、transcript-only 观察和缺口。三份面板 AX 是 CUA 返回的逐字文本副本，
+没有保留截图字节或 CUA JSON envelope；实际输出、快照引用和字节比较可独立复算。
 
-因此，旧 AXPress 路径的 Save disabled 归类为 macOS 原生保存面板与 AX 自动化之间的间歇性
-激活／时序限制；现有证据不支持修改产品保存实现，本轮没有生产代码修复。此层级归因不声称
-已解释 AppKit 独立面板服务的内部机制。可人工复核的最小路径是：在同一实例用鼠标点击 metrics
-并保存，再点击 metadata 并保存，最后分别与快照同名文件做字节比较。该路径保留完整产品保存链，
-只排除 AXPress 激活动作，足以关闭 I2。全新 MPL 字体缓存可能超过现有 8 秒 sidecar 就绪等待的
-冷首启限制仍然有效；本结果不外推为干净安装首次启动、分发或其他平台验收。
+这次新隔离运行足以证明：真实 RepoBrief 的普通指针路径在同一进程且未观察到重启时，可以连续
+保存两类 JSON，文件与快照一致，满足本机普通指针交互技术场景。它不能确定旧 AXPress disabled
+的根因，不能宣称已排除产品或原生层，也不能将问题确定归因于 AX。因为没有确认产品侧修复点，
+本轮没有生产代码修复。可人工复核的最小路径是：在同一实例用普通鼠标点击 metrics 并保存，
+再点击 metadata 并保存，最后分别与快照同名文件做字节比较。
+
+`cleanup-result.json` 和 `final-process-check.json` 记录本次运行实例、app-data、scratch、debug
+bundle、MPL、临时 `.venv` 及对照临时根最终不存在；强守卫源码和逐项 preflight 日志没有留存，
+不能仅凭目录独立审计 guard 实现。`src-tauri/target` 仍保留诊断 Cargo build cache，因此清理结论
+不包括全部构建缓存。全新 MPL 字体缓存可能超过现有 8 秒 sidecar 就绪等待的冷首启限制仍然有效；
+本结果不外推为干净安装首次启动、分发或其他平台验收。
